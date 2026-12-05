@@ -32,10 +32,6 @@ echo "==> link resources"
   -I "$PLATFORM" \
   --manifest app/src/main/AndroidManifest.xml \
   --java build/gen \
-  --min-sdk-version 26 \
-  --target-sdk-version 36 \
-  --version-code 4 \
-  --version-name 1.0.3 \
   build/res.zip
 
 echo "==> compile Java"

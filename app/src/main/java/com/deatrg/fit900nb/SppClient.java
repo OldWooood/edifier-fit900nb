@@ -27,6 +27,7 @@ final class SppClient {
     private final BluetoothAdapter adapter;
     private final BluetoothDevice device;
     private final Listener listener;
+    private final Object lock = new Object();
 
     private volatile boolean running;
     private volatile BluetoothSocket socket;
@@ -59,17 +60,19 @@ final class SppClient {
         IOException last = null;
 
         // Primary path: the service record Edifier advertises.
-        try {
-            s = device.createRfcommSocketToServiceRecord(SPP_UUID);
-            s.connect();
-        } catch (IOException | SecurityException e) {
-            last = e instanceof IOException ? (IOException) e : new IOException(e);
-            closeQuietly(s);
-            s = null;
+        if (running) {
+            try {
+                s = device.createRfcommSocketToServiceRecord(SPP_UUID);
+                s.connect();
+            } catch (IOException | SecurityException e) {
+                last = e instanceof IOException ? (IOException) e : new IOException(e);
+                closeQuietly(s);
+                s = null;
+            }
         }
 
         // Fallback 1: insecure service record.
-        if (s == null) {
+        if (s == null && running) {
             try {
                 s = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
                 s.connect();
@@ -81,7 +84,7 @@ final class SppClient {
         }
 
         // Fallback 2: direct RFCOMM channel 1.
-        if (s == null) {
+        if (s == null && running) {
             try {
                 Method m = device.getClass().getMethod("createRfcommSocket", int.class);
                 s = (BluetoothSocket) m.invoke(device, 1);
@@ -95,6 +98,7 @@ final class SppClient {
         }
 
         if (s == null) {
+            if (!running) return;
             running = false;
             listener.onState("disconnected", "连接失败：" + (last == null ? "未知错误" : safeMessage(last)));
             return;
@@ -105,16 +109,34 @@ final class SppClient {
         }
 
         try {
-            socket = s;
-            input = s.getInputStream();
-            output = s.getOutputStream();
+            synchronized (lock) {
+                if (!running) {
+                    closeQuietly(s);
+                    return;
+                }
+                socket = s;
+                input = s.getInputStream();
+                output = s.getOutputStream();
+            }
         } catch (IOException e) {
             closeQuietly(s);
+            synchronized (lock) {
+                if (socket == s) {
+                    socket = null;
+                    input = null;
+                    output = null;
+                }
+            }
+            if (!running) return;
             running = false;
             listener.onState("disconnected", "获取数据流失败：" + safeMessage(e));
             return;
         }
 
+        if (!running) {
+            close();
+            return;
+        }
         listener.onState("connected", "SPP 已连接");
         readThread = new Thread(this::readLoop, "fit900nb-read");
         readThread.start();
@@ -140,11 +162,18 @@ final class SppClient {
         } catch (RuntimeException e) {
             if (running) listener.onLog("读取异常：" + safeMessage(e));
         } finally {
-            if (running) {
-                running = false;
-                closeQuietly(socket);
-                listener.onState("disconnected", "连接已断开");
+            boolean notify;
+            synchronized (lock) {
+                notify = running;
+                if (notify) {
+                    running = false;
+                    closeQuietly(socket);
+                    socket = null;
+                    input = null;
+                    output = null;
+                }
             }
+            if (notify) listener.onState("disconnected", "连接已断开");
         }
     }
 
@@ -161,18 +190,20 @@ final class SppClient {
             }
         } catch (IOException e) {
             listener.onLog("发送失败：" + safeMessage(e));
-            close();
-            listener.onState("disconnected", "连接已断开");
+            if (close()) listener.onState("disconnected", "连接已断开");
         }
     }
 
-    void close() {
-        if (!running && socket == null) return;
-        running = false;
-        closeQuietly(socket);
-        socket = null;
-        input = null;
-        output = null;
+    boolean close() {
+        synchronized (lock) {
+            if (!running && socket == null && input == null && output == null) return false;
+            running = false;
+            closeQuietly(socket);
+            socket = null;
+            input = null;
+            output = null;
+            return true;
+        }
     }
 
     boolean isRunning() {

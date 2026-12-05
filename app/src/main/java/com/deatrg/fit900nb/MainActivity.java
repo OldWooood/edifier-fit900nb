@@ -15,6 +15,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -23,6 +24,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -30,6 +32,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.method.DigitsKeyListener;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -38,8 +41,11 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.Window;
+import android.view.WindowManager;
+import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.animation.Interpolator;
 import android.view.animation.PathInterpolator;
+import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -65,17 +71,25 @@ public final class MainActivity extends Activity {
     private static final int ROW = 0xFF1C2330;
     private static final int TEXT = 0xFFE8EDF5;
     private static final int MUTED = 0xFF8593A8;
-    private static final int FAINT = 0xFF5C6A7E;
+    private static final int FAINT = 0xFF77869A;
     private static final int ACCENT = 0xFF5B8CFF;
+    private static final int ACCENT_FILL = 0xFF3D6FE8;
     private static final int ACCENT_DIM = 0x335B8CFF;
     private static final int GREEN = 0xFF43D39E;
     private static final int AMBER = 0xFFF0B35B;
     private static final int RED = 0xFFFF6B6B;
 
+    private static final int SETTINGS_BLUETOOTH = 0;
+    private static final int SETTINGS_APP = 1;
+    private static final int SETTINGS_PERMISSION = 2;
+
     private static final int DEFAULT_ANC_INDEX = 0x10;
     private static final long ANC_SWITCH_COOLDOWN_MS = 2200L;
     private static final long SCENE_SWITCH_COOLDOWN_MS = 1500L;
     private static final long SHUTDOWN_CONFIRM_TIMEOUT_MS = 3000L;
+    private static final long BATTERY_QUERY_COOLDOWN_MS = 900L;
+    private static final int LOG_LIMIT = 14000;
+    private static final long STATUS_PULSE_MS = 760L;
 
     private static final long PRESS_ANIMATION_MS = 120L;
     private static final long COLOR_TRANSITION_MS = 150L;
@@ -100,16 +114,23 @@ public final class MainActivity extends Activity {
     private SppClient spp;
     private BluetoothDevice selected;
     private boolean connected;
+    private boolean connecting;
+    private int settingsMode = SETTINGS_BLUETOOTH;
+    private boolean btPermissionRequested;
+    private boolean permissionDialogShown;
+    private boolean logFollow = true;
     private int queryGeneration;
     private int clientGeneration;
     private long lastAncSwitchAt;
     private long lastSceneSwitchAt;
+    private long lastBatteryQueryAt;
     private int ancSwitchToken;
     private int sceneSwitchToken;
     private int pendingAncValue = -1;
     private int pendingSceneMode = -1;
     private boolean shutdownConfirmPending;
     private int shutdownConfirmToken;
+    private ValueAnimator statusPulse;
 
     private int batteryPercent = -1;
     private boolean charging;
@@ -119,6 +140,7 @@ public final class MainActivity extends Activity {
     private int sceneMenu = -1;
     private String version = "";
     private String btName = "";
+    private String appVersionName = "";
 
     private View statusDot;
     private TextView statusText;
@@ -136,6 +158,7 @@ public final class MainActivity extends Activity {
     private LinearLayout sceneList;
     private TextView infoText;
     private ScrollView mainScroll;
+    private LinearLayout rootLayout;
     private LinearLayout debugCard;
     private TextView logView;
     private ScrollView logScroll;
@@ -149,6 +172,7 @@ public final class MainActivity extends Activity {
         window.setNavigationBarColor(BG);
 
         adapter = BluetoothAdapter.getDefaultAdapter();
+        appVersionName = appVersion();
         buildUi();
         ensureBtPermission();
         refreshTargetDevice();
@@ -158,7 +182,32 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (connecting) setStatusDot(AMBER, true);
         if (hasBtPermission()) refreshTargetDevice();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        stopStatusPulse();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // Catches Bluetooth toggles made from quick settings while we stayed
+        // in the foreground; onResume only fires when we leave the app.
+        if (hasFocus && !connected && !connecting && hasBtPermission()) {
+            refreshTargetDevice();
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Large-screen devices ignore the portrait lock on Android 16. Keep the
+        // SPP connection alive and just re-center the content.
+        if (rootLayout != null) applyContentWidth(rootLayout);
     }
 
     @Override
@@ -167,13 +216,20 @@ public final class MainActivity extends Activity {
         setIntent(intent);
         // singleTask: launcher taps reuse this instance instead of creating a
         // second MainActivity with its own (disconnected) SppClient.
-        if (!connected && hasBtPermission()) refreshTargetDevice();
+        if (!connected && !connecting && hasBtPermission()) refreshTargetDevice();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        if (spp != null) spp.close();
+        clientGeneration++;
+        queryGeneration++;
+        ui.removeCallbacksAndMessages(null);
+        stopStatusPulse();
+        if (spp != null) {
+            spp.close();
+            spp = null;
+        }
     }
 
     // ---------------------------------------------------------------- UI
@@ -188,14 +244,17 @@ public final class MainActivity extends Activity {
         scroll.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
         // Android 15+ draws edge-to-edge by default; keep content clear of the bars.
         scroll.setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(0, insets.getSystemWindowInsetTop(),
-                    0, insets.getSystemWindowInsetBottom());
+            view.setPadding(insets.getSystemWindowInsetLeft(),
+                    insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(),
+                    insets.getSystemWindowInsetBottom());
             return insets;
         });
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(20), dp(20), dp(40));
+        rootLayout = root;
+        applyContentWidth(root);
         scroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         setContentView(scroll);
@@ -221,11 +280,16 @@ public final class MainActivity extends Activity {
         badge.setGravity(Gravity.CENTER);
         badge.setLetterSpacing(0.12f);
         badge.setPadding(dp(10), dp(6), dp(10), dp(6));
-        badge.setBackground(bg(ACCENT_DIM, 20));
+        badge.setMinWidth(dp(48));
+        badge.setMinHeight(dp(36));
+        badge.setBackground(statefulBackground(badge, ACCENT_DIM, 20));
+        badge.setContentDescription("SPP 调试面板，长按显示或隐藏");
+        badge.setTooltipText("长按打开调试台");
         badge.setOnLongClickListener(v -> {
             toggleDebugCard();
             return true;
         });
+        installPressFeedback(badge);
         header.addView(badge);
 
         // Connection card
@@ -249,6 +313,7 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         statusText = text("未连接", 15, TEXT, Typeface.BOLD);
+        statusText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         statusBox.addView(statusText);
         deviceText = text("正在查找已配对的耳机…", 11, MUTED, Typeface.NORMAL);
         deviceText.setPadding(0, dp(3), 0, 0);
@@ -257,8 +322,11 @@ public final class MainActivity extends Activity {
         batteryPill = text("—", 12, MUTED, Typeface.BOLD);
         batteryPill.setGravity(Gravity.CENTER);
         batteryPill.setPadding(dp(10), dp(6), dp(10), dp(6));
+        batteryPill.setMinHeight(dp(32));
         batteryPill.setBackground(statefulBackground(batteryPill, ROW, 12));
         batteryPill.setContentDescription("电量未知，点击刷新");
+        batteryPill.setTooltipText("点击刷新电量");
+        batteryPill.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         batteryPill.setVisibility(View.GONE);
         batteryPill.setOnClickListener(v -> queryBattery());
         installPressFeedback(batteryPill);
@@ -272,7 +340,11 @@ public final class MainActivity extends Activity {
         connectionCard.addView(connectButton, btnParams(14));
 
         settingsButton = action("打开系统蓝牙设置", false);
-        settingsButton.setOnClickListener(v -> openBluetoothSettings());
+        settingsButton.setOnClickListener(v -> {
+            if (settingsMode == SETTINGS_APP) openAppSettings();
+            else if (settingsMode == SETTINGS_PERMISSION) ensureBtPermission();
+            else openBluetoothSettings();
+        });
         connectionCard.addView(settingsButton, btnParams(8));
 
         shutdownButton = dangerAction("关闭耳机电源");
@@ -291,42 +363,24 @@ public final class MainActivity extends Activity {
         noiseHeader.addView(text("降噪模式", 16, TEXT, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         ancCurrent = text("未获取", 11, MUTED, Typeface.NORMAL);
+        ancCurrent.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         noiseHeader.addView(ancCurrent);
 
         ancSpinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
         ancSpinner.setIndeterminate(true);
         ancSpinner.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        ancSpinner.setContentDescription("正在切换降噪模式");
         ancSpinner.setVisibility(View.GONE);
         LinearLayout.LayoutParams spinnerLp = new LinearLayout.LayoutParams(dp(18), dp(18));
         spinnerLp.setMargins(dp(8), 0, 0, 0);
         noiseHeader.addView(ancSpinner, spinnerLp);
 
-        HorizontalScrollView modeScroll = new HorizontalScrollView(this);
-        modeScroll.setHorizontalScrollBarEnabled(false);
         modeList = new LinearLayout(this);
-        modeList.setOrientation(LinearLayout.HORIZONTAL);
-        modeScroll.addView(modeList);
+        modeList.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         modeLp.topMargin = dp(14);
-        noiseCard.addView(modeScroll, modeLp);
-
-        LinearLayout ancFooter = new LinearLayout(this);
-        ancFooter.setOrientation(LinearLayout.HORIZONTAL);
-        ancFooter.setGravity(Gravity.CENTER_VERTICAL);
-        ancFooter.setPadding(0, dp(12), 0, 0);
-        noiseCard.addView(ancFooter);
-
-        ancIndexText = text("索引 0x" + hex2(ancIndex), 10, FAINT, Typeface.NORMAL);
-        ancIndexText.setPadding(dp(8), dp(5), dp(8), dp(5));
-        ancIndexText.setBackground(statefulBackground(ancIndexText, ROW, 20));
-        ancIndexText.setContentDescription("修改 ANC 索引");
-        ancIndexText.setOnClickListener(v -> showAncIndexDialog());
-        installPressFeedback(ancIndexText);
-        ancFooter.addView(ancIndexText);
-        TextView ancHint = text("点击索引可手动覆盖", 10, FAINT, Typeface.NORMAL);
-        ancHint.setPadding(dp(8), 0, 0, 0);
-        ancFooter.addView(ancHint);
+        noiseCard.addView(modeList, modeLp);
 
         // Scene modes: music / game / spatial
         LinearLayout sceneCard = card();
@@ -340,11 +394,13 @@ public final class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         sceneCurrent = text("未获取", 11, MUTED, Typeface.NORMAL);
+        sceneCurrent.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         sceneHeader.addView(sceneCurrent);
 
         sceneSpinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
         sceneSpinner.setIndeterminate(true);
         sceneSpinner.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        sceneSpinner.setContentDescription("正在切换模式");
         sceneSpinner.setVisibility(View.GONE);
         LinearLayout.LayoutParams sceneSpinnerLp = new LinearLayout.LayoutParams(dp(18), dp(18));
         sceneSpinnerLp.setMargins(dp(8), 0, 0, 0);
@@ -357,34 +413,47 @@ public final class MainActivity extends Activity {
         sceneLp.topMargin = dp(14);
         sceneCard.addView(sceneList, sceneLp);
 
-        TextView sceneHint = text("音乐 / 游戏 / 空间音效", 10, FAINT, Typeface.NORMAL);
-        sceneHint.setPadding(0, dp(10), 0, 0);
-        sceneCard.addView(sceneHint);
-
-        // Info card
-        LinearLayout infoCard = card();
-        root.addView(infoCard, cardParams(14));
-        infoCard.addView(text("设备信息", 16, TEXT, Typeface.BOLD));
-
-        infoText = mono("", 11, MUTED);
-        infoText.setLineSpacing(dp(3), 1.15f);
-        infoText.setTextIsSelectable(true);
-        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        infoLp.topMargin = dp(12);
-        infoCard.addView(infoText, infoLp);
-        updateInfo();
-
         // Debug card (hidden; long-press the SPP badge to reveal)
         debugCard = card();
         root.addView(debugCard, cardParams(14));
         debugCard.setVisibility(View.GONE);
         debugCard.addView(text("高级 / 调试", 16, TEXT, Typeface.BOLD));
 
+        TextView infoHeader = text("设备信息", 11, MUTED, Typeface.BOLD);
+        infoHeader.setPadding(0, dp(12), 0, 0);
+        debugCard.addView(infoHeader);
+
+        infoText = mono("", 11, MUTED);
+        infoText.setLineSpacing(dp(3), 1.15f);
+        infoText.setTextIsSelectable(true);
+        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        infoLp.topMargin = dp(8);
+        debugCard.addView(infoText, infoLp);
+        updateInfo();
+
+        LinearLayout debugAncRow = new LinearLayout(this);
+        debugAncRow.setOrientation(LinearLayout.HORIZONTAL);
+        debugAncRow.setGravity(Gravity.CENTER_VERTICAL);
+        debugAncRow.setPadding(0, dp(12), 0, 0);
+        debugCard.addView(debugAncRow);
+
+        ancIndexText = text("ANC 索引 0x" + hex2(ancIndex), 10, MUTED, Typeface.NORMAL);
+        ancIndexText.setPadding(dp(8), dp(6), dp(8), dp(6));
+        ancIndexText.setMinHeight(dp(32));
+        ancIndexText.setBackground(statefulBackground(ancIndexText, ROW, 20));
+        ancIndexText.setContentDescription("修改 ANC 索引");
+        ancIndexText.setOnClickListener(v -> showAncIndexDialog());
+        installPressFeedback(ancIndexText);
+        debugAncRow.addView(ancIndexText);
+        TextView ancHint = text("手动覆盖设备返回的 ANC 槽位", 10, FAINT, Typeface.NORMAL);
+        ancHint.setPadding(dp(8), 0, 0, 0);
+        debugAncRow.addView(ancHint);
+
         TextView debugHint = text(
                 "输入十六进制命令。例：CC 或 C1 10 03 或完整帧 AA EC ...",
                 10, FAINT, Typeface.NORMAL);
-        debugHint.setPadding(0, dp(6), 0, dp(10));
+        debugHint.setPadding(0, dp(14), 0, dp(10));
         debugCard.addView(debugHint);
 
         consoleInput = new EditText(this);
@@ -397,6 +466,14 @@ public final class MainActivity extends Activity {
         consoleInput.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        consoleInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        consoleInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                sendConsole();
+                return true;
+            }
+            return false;
+        });
         consoleInput.setPadding(dp(12), dp(10), dp(12), dp(10));
         consoleInput.setBackground(bg(CARD_2, 12));
         debugCard.addView(consoleInput, new LinearLayout.LayoutParams(
@@ -443,6 +520,12 @@ public final class MainActivity extends Activity {
         logScroll.setFocusable(false);
         logScroll.setFocusableInTouchMode(false);
         logScroll.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        logScroll.setOnScrollChangeListener((v, scrollX, scrollY, oldX, oldY) -> {
+            if (debugCard == null || debugCard.getVisibility() != View.VISIBLE) return;
+            int distance = logView.getBottom() + logScroll.getPaddingBottom()
+                    - (scrollY + logScroll.getHeight());
+            logFollow = distance <= dp(24);
+        });
         logScroll.addView(logView);
         LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(220));
@@ -453,7 +536,7 @@ public final class MainActivity extends Activity {
         copy.setOnClickListener(v -> copyLog());
         debugCard.addView(copy, btnParams(10));
 
-        TextView footer = text("协议：Edifier SPP v2 · 明文 · CRC8(sum) · 非官方 App",
+        TextView footer = text("非官方 App · 仅供个人研究与互操作性测试",
                 9, FAINT, Typeface.NORMAL);
         footer.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
@@ -519,7 +602,7 @@ public final class MainActivity extends Activity {
         TextView view = text(label, 13, primary ? Color.WHITE : TEXT, Typeface.BOLD);
         view.setGravity(Gravity.CENTER);
         view.setPadding(dp(14), 0, dp(14), 0);
-        view.setBackground(statefulBackground(view, primary ? ACCENT : ROW, 14));
+        view.setBackground(statefulBackground(view, primary ? ACCENT_FILL : ROW, 14));
         view.setClickable(true);
         view.setFocusable(true);
         installPressFeedback(view);
@@ -553,6 +636,30 @@ public final class MainActivity extends Activity {
 
     private boolean motionEnabled() {
         return ValueAnimator.areAnimatorsEnabled();
+    }
+
+    private void setStatusDot(int color, boolean pulse) {
+        if (statusDot == null) return;
+        stopStatusPulse();
+        statusDot.setBackground(oval(color));
+        if (!pulse || !motionEnabled()) return;
+
+        ValueAnimator animator = ValueAnimator.ofFloat(1f, 0.35f);
+        animator.setDuration(STATUS_PULSE_MS);
+        animator.setRepeatMode(ValueAnimator.REVERSE);
+        animator.setRepeatCount(ValueAnimator.INFINITE);
+        animator.setInterpolator(new AccelerateDecelerateInterpolator());
+        animator.addUpdateListener(a -> statusDot.setAlpha((float) a.getAnimatedValue()));
+        animator.start();
+        statusPulse = animator;
+    }
+
+    private void stopStatusPulse() {
+        if (statusPulse != null) {
+            statusPulse.cancel();
+            statusPulse = null;
+        }
+        if (statusDot != null) statusDot.setAlpha(1f);
     }
 
     private int withAlpha(int color, int alpha) {
@@ -750,8 +857,29 @@ public final class MainActivity extends Activity {
                 });
     }
 
+    private void scrollLogToBottomIfFollowing() {
+        if (logScroll == null || !logFollow) return;
+        logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+    }
+
     private int dp(float value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void applyContentWidth(LinearLayout root) {
+        int widthDp = getResources().getConfiguration().screenWidthDp;
+        int sidePaddingDp = Math.max(20, (widthDp - 560) / 2);
+        root.setPadding(dp(sidePaddingDp), dp(20), dp(sidePaddingDp), dp(40));
+    }
+
+    private String appVersion() {
+        try {
+            String name = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionName;
+            return name == null ? "" : name;
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private static String hex2(int value) {
@@ -768,6 +896,12 @@ public final class MainActivity extends Activity {
 
     private void ensureBtPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasBtPermission()) {
+            if (btPermissionRequested
+                    && !shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT)) {
+                showPermissionSettingsDialog();
+                return;
+            }
+            btPermissionRequested = true;
             requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, REQ_BT);
         }
     }
@@ -779,28 +913,57 @@ public final class MainActivity extends Activity {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 refreshTargetDevice();
             } else {
-                toast("需要蓝牙权限才能连接耳机");
-                statusText.setText("缺少蓝牙权限");
-                deviceText.setText("请在系统设置中允许“附近的设备”权限");
+                showPermissionDeniedUi();
             }
         }
     }
 
+    private void showPermissionDeniedUi() {
+        statusText.setText("需要蓝牙权限");
+        setStatusDot(AMBER, false);
+        deviceText.setText("请允许“附近的设备”权限后重试");
+        setConnectAvailable(false);
+        boolean canAsk = shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT);
+        setSettingsButtonMode(canAsk ? SETTINGS_PERMISSION : SETTINGS_APP);
+        if (!canAsk) {
+            showPermissionSettingsDialog();
+        } else {
+            toast("需要蓝牙权限才能连接耳机");
+        }
+    }
+
+    private void showPermissionSettingsDialog() {
+        if (permissionDialogShown) return;
+        permissionDialogShown = true;
+        new AlertDialog.Builder(this)
+                .setTitle("需要蓝牙权限")
+                .setMessage("“附近的设备”权限用于查找并连接已配对的耳机。也可以稍后在应用设置中手动开启。")
+                .setPositiveButton("去设置", (dialog, which) -> openAppSettings())
+                .setNegativeButton("稍后", null)
+                .setOnDismissListener(dialog -> permissionDialogShown = false)
+                .show();
+    }
+
     private void refreshTargetDevice() {
-        if (connected) return;
+        if (connected || connecting) return;
 
         if (adapter == null) {
             selected = null;
             statusText.setText("蓝牙不可用");
             deviceText.setText("这台设备不支持蓝牙");
+            setStatusDot(AMBER, false);
             setConnectAvailable(false);
+            setSettingsButtonMode(SETTINGS_BLUETOOTH);
             return;
         }
         if (!hasBtPermission()) {
             selected = null;
             statusText.setText("需要蓝牙权限");
             deviceText.setText("请允许“附近的设备”权限");
+            setStatusDot(AMBER, false);
             setConnectAvailable(false);
+            boolean canAsk = shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT);
+            setSettingsButtonMode(canAsk ? SETTINGS_PERMISSION : SETTINGS_APP);
             return;
         }
         try {
@@ -808,26 +971,30 @@ public final class MainActivity extends Activity {
                 selected = null;
                 statusText.setText("蓝牙未开启");
                 deviceText.setText("请先打开系统蓝牙");
-                statusDot.setBackground(oval(AMBER));
+                setStatusDot(AMBER, false);
                 setConnectAvailable(false);
+                setSettingsButtonMode(SETTINGS_BLUETOOTH);
                 return;
             }
             BluetoothDevice found = null;
+            int bestScore = 0;
             for (BluetoothDevice device : adapter.getBondedDevices()) {
-                if (isTarget(device)) {
+                int score = targetScore(device);
+                if (score > bestScore) {
+                    bestScore = score;
                     found = device;
-                    break;
                 }
             }
             selected = found;
+            setSettingsButtonMode(SETTINGS_BLUETOOTH);
             if (found != null) {
                 statusText.setText("未连接");
-                statusDot.setBackground(oval(FAINT));
+                setStatusDot(FAINT, false);
                 deviceText.setText(safeName(found) + " · " + safeAddress(found));
                 setConnectAvailable(true);
             } else {
                 statusText.setText("未找到耳机");
-                statusDot.setBackground(oval(AMBER));
+                setStatusDot(AMBER, false);
                 deviceText.setText("请先在系统蓝牙中配对 EDIFIER Fit900NB");
                 setConnectAvailable(false);
             }
@@ -835,19 +1002,42 @@ public final class MainActivity extends Activity {
             selected = null;
             statusText.setText("需要蓝牙权限");
             deviceText.setText("无法读取已配对设备");
+            setStatusDot(AMBER, false);
             setConnectAvailable(false);
+            setSettingsButtonMode(SETTINGS_APP);
+        }
+    }
+
+    private void setSettingsButtonMode(int mode) {
+        if (settingsButton == null) return;
+        settingsMode = mode;
+        if (mode == SETTINGS_APP) {
+            settingsButton.setText("前往应用设置授权");
+        } else if (mode == SETTINGS_PERMISSION) {
+            settingsButton.setText("重新授权蓝牙权限");
+        } else {
+            settingsButton.setText("打开系统蓝牙设置");
         }
     }
 
     private void setConnectAvailable(boolean available) {
         if (connectButton == null) return;
-        connectButton.setClickable(available);
+        connectButton.setEnabled(available);
         animateAlpha(connectButton, available ? 1f : 0.55f);
     }
 
-    private boolean isTarget(BluetoothDevice device) {
+    /**
+     * Fit900NB Turbo is a different product with a different SPP service, so
+     * it must never win the match. Prefer an exact Fit900NB over any other
+     * bonded EDIFIER headset.
+     */
+    private int targetScore(BluetoothDevice device) {
         String name = safeName(device).toUpperCase(Locale.ROOT);
-        return name.contains("EDIFIER") || name.contains("FIT900");
+        if (name.contains("TURBO")) return 0;
+        if (name.contains("FIT900NB")) return 4;
+        if (name.contains("FIT900")) return 3;
+        if (name.contains("EDIFIER")) return 1;
+        return 0;
     }
 
     private String safeName(BluetoothDevice device) {
@@ -875,10 +1065,21 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void openAppSettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null));
+            startActivity(intent);
+        } catch (Exception e) {
+            toast("无法打开应用设置");
+        }
+    }
+
     // ---------------------------------------------------------- connection
 
     private void onConnectClicked() {
         if (connected) {
+            clientGeneration++;
             if (spp != null) spp.close();
             handleConnectionState("disconnected", "已断开连接");
             return;
@@ -900,12 +1101,16 @@ public final class MainActivity extends Activity {
             ensureBtPermission();
             return;
         }
+        // Invalidate callbacks from the previous client before closing it, so
+        // a late "disconnected" state cannot reset the new connection UI.
+        clientGeneration++;
         if (spp != null) {
             spp.close();
             spp = null;
         }
         selected = device;
         connected = false;
+        connecting = true;
         queryGeneration++;
         batteryPercent = -1;
         charging = false;
@@ -914,6 +1119,7 @@ public final class MainActivity extends Activity {
         sceneMenu = -1;
         lastAncSwitchAt = 0;
         lastSceneSwitchAt = 0;
+        lastBatteryQueryAt = 0;
         ancSwitchToken++;
         sceneSwitchToken++;
         pendingAncValue = -1;
@@ -931,15 +1137,15 @@ public final class MainActivity extends Activity {
         updateInfo();
 
         statusText.setText("正在连接");
-        statusDot.setBackground(oval(AMBER));
+        setStatusDot(AMBER, true);
         deviceText.setText(safeName(device) + " · " + safeAddress(device));
         connectButton.setText("连接中…");
+        connectButton.setEnabled(false);
         animateAlpha(connectButton, 0.65f);
-        connectButton.setClickable(false);
         resetShutdownButton();
         if (shutdownButton != null) shutdownButton.setVisibility(View.GONE);
 
-        final int generation = ++clientGeneration;
+        final int generation = clientGeneration;
         spp = new SppClient(adapter, device, new SppClient.Listener() {
             @Override
             public void onState(String state, String message) {
@@ -968,11 +1174,12 @@ public final class MainActivity extends Activity {
     private void handleConnectionState(String state, String message) {
         if ("connected".equals(state)) {
             connected = true;
+            connecting = false;
             statusText.setText("已连接");
-            statusDot.setBackground(oval(GREEN));
+            setStatusDot(GREEN, false);
             connectButton.setText("断开连接");
+            connectButton.setEnabled(true);
             animateAlpha(connectButton, 1f);
-            connectButton.setClickable(true);
             if (selected != null) {
                 deviceText.setText(safeName(selected) + " · " + safeAddress(selected));
             }
@@ -984,30 +1191,66 @@ public final class MainActivity extends Activity {
             appendLog("SYS", message);
             queryAll();
         } else if ("connecting".equals(state)) {
+            connecting = true;
             statusText.setText("正在连接");
-            statusDot.setBackground(oval(AMBER));
+            setStatusDot(AMBER, true);
             appendLog("SYS", message);
         } else {
             connected = false;
+            connecting = false;
             statusText.setText("未连接");
-            statusDot.setBackground(oval(FAINT));
+            setStatusDot(FAINT, false);
             connectButton.setText("连接耳机");
+            connectButton.setEnabled(true);
             animateAlpha(connectButton, 1f);
-            connectButton.setClickable(true);
             appendLog("SYS", message);
             setBatteryVisible(false);
             ancSwitchToken++;
             pendingAncValue = -1;
             showAncSpinner(false);
             setModeButtonsEnabled(true);
+            updateAncUi();
             sceneSwitchToken++;
             pendingSceneMode = -1;
             showSceneSpinner(false);
             setSceneButtonsEnabled(true);
+            updateSceneUi();
             resetShutdownButton();
             if (shutdownButton != null) shutdownButton.setVisibility(View.GONE);
             refreshTargetDevice();
+
+            boolean failure = message != null && (message.startsWith("连接失败")
+                    || message.startsWith("获取数据流失败")
+                    || message.startsWith("发送失败"));
+            if (failure) {
+                if (selected != null) {
+                    statusText.setText("连接失败");
+                    setStatusDot(RED, false);
+                }
+                String displayMessage = friendlyFailure(message);
+                deviceText.setText(displayMessage);
+                toast(displayMessage);
+            } else if ("连接已断开".equals(message)) {
+                toast("连接已断开");
+            }
         }
+    }
+
+    private static String friendlyFailure(String message) {
+        if (message == null) return "连接失败";
+        String lower = message.toLowerCase(Locale.ROOT);
+        if (lower.contains("busy") || lower.contains("read failed")
+                || lower.contains("socket might closed") || lower.contains("connection reset")
+                || lower.contains("broken pipe")) {
+            return "连接失败：耳机可能正被其他 App 占用，请先关闭 Edifier Connect 再重试";
+        }
+        if (lower.contains("timeout") || lower.contains("timed out")) {
+            return "连接失败：耳机没有响应，请确认耳机已开机并在附近";
+        }
+        if (lower.contains("security") || lower.contains("permission")) {
+            return "连接失败：蓝牙权限不足，请检查“附近的设备”权限";
+        }
+        return message;
     }
 
     private void toggleDebugCard() {
@@ -1019,7 +1262,10 @@ public final class MainActivity extends Activity {
             debugCard.setVisibility(show ? View.VISIBLE : View.GONE);
             debugCard.setAlpha(1f);
             debugCard.setTranslationY(0f);
-            if (show) scrollToDebugCard();
+            if (show) {
+                scrollToDebugCard();
+                scrollLogToBottomIfFollowing();
+            }
         } else if (show) {
             debugCard.setVisibility(View.VISIBLE);
             debugCard.setAlpha(0f);
@@ -1031,6 +1277,7 @@ public final class MainActivity extends Activity {
                     .setInterpolator(EASE_OUT)
                     .start();
             scrollToDebugCard();
+            scrollLogToBottomIfFollowing();
         } else {
             debugCard.animate()
                     .alpha(0f)
@@ -1077,8 +1324,13 @@ public final class MainActivity extends Activity {
             toast("请先连接耳机");
             return;
         }
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastBatteryQueryAt < BATTERY_QUERY_COOLDOWN_MS) return;
+        lastBatteryQueryAt = now;
         sendCommand(Protocol.CMD_BATTERY, new byte[0]);
-        ui.postDelayed(() -> sendCommand(Protocol.CMD_DEVICE_STATE, new byte[0]), 260);
+        ui.postDelayed(() -> {
+            if (connected) sendCommand(Protocol.CMD_DEVICE_STATE, new byte[0]);
+        }, 260);
     }
 
     private void onShutdownClicked() {
@@ -1223,18 +1475,20 @@ public final class MainActivity extends Activity {
             batteryPill.setText(batteryPercent + "%" + (isCharging ? " ⚡" : ""));
             batteryPill.setContentDescription("电量 " + batteryPercent + "%"
                     + (isCharging ? "，充电中" : "") + "，点击刷新");
-            batteryPill.setTextColor(ACCENT);
-            setFillColor(batteryPill, ACCENT_DIM);
+            animateTextColor(batteryPill, Color.WHITE);
+            animateFillColor(batteryPill, ACCENT_DIM);
         }
     }
 
     private void updateBatteryUi() {
         if (batteryPill != null) {
-            batteryPill.setText(batteryPercent < 0 ? "—" : batteryPercent + "%");
+            batteryPill.setText(batteryPercent < 0
+                    ? "—" : batteryPercent + "%" + (charging ? " ⚡" : ""));
             batteryPill.setContentDescription(batteryPercent < 0
-                    ? "电量未知，点击刷新" : "电量 " + batteryPercent + "%，点击刷新");
-            batteryPill.setTextColor(batteryPercent < 0 ? MUTED : ACCENT);
-            setFillColor(batteryPill, batteryPercent < 0 ? ROW : ACCENT_DIM);
+                    ? "电量未知，点击刷新" : "电量 " + batteryPercent + "%"
+                    + (charging ? "，充电中" : "") + "，点击刷新");
+            animateTextColor(batteryPill, batteryPercent < 0 ? MUTED : Color.WHITE);
+            animateFillColor(batteryPill, batteryPercent < 0 ? ROW : ACCENT_DIM);
         }
     }
 
@@ -1260,25 +1514,30 @@ public final class MainActivity extends Activity {
             value = payload[0] & 0xFF;
         }
 
+        // Ignore a query response that races an in-flight set; otherwise the
+        // old value briefly flips the highlight back before the device applies
+        // the new mode.
+        if (pendingAncValue >= 0 && value != pendingAncValue) return;
         if (index <= 0) index = DEFAULT_ANC_INDEX;
         if (index != ancIndex) {
             ancIndex = index;
             rebuildModes();
         }
+        if (pendingAncValue >= 0) pendingAncValue = -1;
         ancValue = value;
-        if (pendingAncValue >= 0 && value == pendingAncValue) {
-            pendingAncValue = -1;
-        }
         updateAncUi();
     }
 
     private void parseScene(byte[] payload) {
         if (payload.length == 0) return;
-        sceneMode = payload[0] & 0xFF;
-        sceneMenu = payload.length > 1 ? payload[1] & 0xFF : -1;
-        if (pendingSceneMode >= 0 && sceneMode == pendingSceneMode) {
+        int mode = payload[0] & 0xFF;
+        int menu = payload.length > 1 ? payload[1] & 0xFF : -1;
+        if (pendingSceneMode >= 0) {
+            if (mode != pendingSceneMode) return;
             pendingSceneMode = -1;
         }
+        sceneMode = mode;
+        sceneMenu = menu;
         updateSceneUi();
     }
 
@@ -1309,38 +1568,55 @@ public final class MainActivity extends Activity {
         modeRows.clear();
 
         String[] names = modeNames(ancIndex);
+        LinearLayout row = null;
         for (int i = 0; i < names.length; i++) {
-            createModeButton(i + 1, names[i]);
+            if (i % 3 == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setBaselineAligned(false);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i > 0) rowLp.topMargin = dp(6);
+                modeList.addView(row, rowLp);
+            }
+            boolean lastInRow = i % 3 == 2 || i == names.length - 1;
+            createModeButton(row, i + 1, names[i], lastInRow);
         }
     }
 
-    private void createModeButton(int value, String name) {
+    private void createModeButton(LinearLayout row, int value, String name, boolean lastInRow) {
         TextView button = text(name, 12, TEXT, Typeface.BOLD);
         button.setGravity(Gravity.CENTER);
         button.setPadding(dp(9), dp(10), dp(9), dp(10));
+        button.setMinHeight(dp(44));
         button.setBackground(statefulBackground(button, ROW, 12));
         button.setClickable(true);
         button.setFocusable(true);
         button.setOnClickListener(v -> setAnc(value));
         installPressFeedback(button);
 
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, 0, dp(6), 0);
-        modeList.addView(button, lp);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(0, 0, lastInRow ? 0 : dp(6), 0);
+        row.addView(button, lp);
         modeRows.add(new ModeRow(value, button));
     }
 
     private void updateAncUi() {
         if (ancCurrent == null) return;
-        ancCurrent.setText(ancValue >= 0 ? "当前：" + modeName(ancIndex, ancValue) : "未获取");
-        ancIndexText.setText("索引 0x" + hex2(ancIndex));
+        String prefix = connected ? "当前：" : "上次：";
+        ancCurrent.setText(ancValue >= 0 ? prefix + modeName(ancIndex, ancValue) : "未获取");
+        ancIndexText.setText("ANC 索引 0x" + hex2(ancIndex));
         ancIndexText.setContentDescription("ANC 索引 0x" + hex2(ancIndex) + "，点击修改");
 
         for (ModeRow row : modeRows) {
             boolean applied = row.value == ancValue;
-            animateFillColor(row.button, applied ? ACCENT : ROW);
+            animateFillColor(row.button, applied ? ACCENT_FILL : ROW);
             animateTextColor(row.button, applied ? Color.WHITE : TEXT);
+            row.button.setSelected(applied);
+            row.button.setContentDescription(row.button.getText()
+                    + (applied ? "，已选中" : ""));
         }
         updateInfo();
     }
@@ -1350,6 +1626,9 @@ public final class MainActivity extends Activity {
             toast("请先连接耳机");
             return;
         }
+        // Re-tapping the mode that is already applied should not lock the row
+        // for another 2.2 seconds just to send the same command again.
+        if (value == ancValue) return;
         long now = SystemClock.elapsedRealtime();
         if (now - lastAncSwitchAt < ANC_SWITCH_COOLDOWN_MS) return;
         lastAncSwitchAt = now;
@@ -1387,7 +1666,8 @@ public final class MainActivity extends Activity {
     private void setModeButtonsEnabled(boolean enabled) {
         for (ModeRow row : modeRows) {
             row.button.setEnabled(enabled);
-            animateAlpha(row.button, enabled ? 1f : 0.55f);
+            boolean active = row.value == ancValue;
+            animateAlpha(row.button, enabled || active ? 1f : 0.55f);
         }
     }
 
@@ -1406,14 +1686,15 @@ public final class MainActivity extends Activity {
         sceneRows.clear();
         String[] names = {"音乐", "游戏", "空间音效"};
         for (int i = 0; i < names.length; i++) {
-            createSceneButton(i, names[i]);
+            createSceneButton(i, names[i], i == names.length - 1);
         }
     }
 
-    private void createSceneButton(int mode, String name) {
+    private void createSceneButton(int mode, String name, boolean last) {
         TextView button = text(name, 12, TEXT, Typeface.BOLD);
         button.setGravity(Gravity.CENTER);
         button.setPadding(dp(9), dp(10), dp(9), dp(10));
+        button.setMinHeight(dp(44));
         button.setBackground(statefulBackground(button, ROW, 12));
         button.setClickable(true);
         button.setFocusable(true);
@@ -1422,18 +1703,22 @@ public final class MainActivity extends Activity {
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(0, 0, dp(6), 0);
+        lp.setMargins(0, 0, last ? 0 : dp(6), 0);
         sceneList.addView(button, lp);
         sceneRows.add(new SceneRow(mode, button));
     }
 
     private void updateSceneUi() {
         if (sceneCurrent == null) return;
-        sceneCurrent.setText(sceneMode >= 0 ? "当前：" + sceneName(sceneMode) : "未获取");
+        String prefix = connected ? "当前：" : "上次：";
+        sceneCurrent.setText(sceneMode >= 0 ? prefix + sceneName(sceneMode) : "未获取");
         for (SceneRow row : sceneRows) {
             boolean applied = row.mode == sceneMode;
-            animateFillColor(row.button, applied ? ACCENT : ROW);
+            animateFillColor(row.button, applied ? ACCENT_FILL : ROW);
             animateTextColor(row.button, applied ? Color.WHITE : TEXT);
+            row.button.setSelected(applied);
+            row.button.setContentDescription(row.button.getText()
+                    + (applied ? "，已选中" : ""));
         }
         updateInfo();
     }
@@ -1443,6 +1728,7 @@ public final class MainActivity extends Activity {
             toast("请先连接耳机");
             return;
         }
+        if (mode == sceneMode) return;
         long now = SystemClock.elapsedRealtime();
         if (now - lastSceneSwitchAt < SCENE_SWITCH_COOLDOWN_MS) return;
         lastSceneSwitchAt = now;
@@ -1478,7 +1764,8 @@ public final class MainActivity extends Activity {
     private void setSceneButtonsEnabled(boolean enabled) {
         for (SceneRow row : sceneRows) {
             row.button.setEnabled(enabled);
-            animateAlpha(row.button, enabled ? 1f : 0.55f);
+            boolean active = row.mode == sceneMode;
+            animateAlpha(row.button, enabled || active ? 1f : 0.55f);
         }
     }
 
@@ -1513,26 +1800,50 @@ public final class MainActivity extends Activity {
         input.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        input.setKeyListener(DigitsKeyListener.getInstance("0123456789abcdefABCDEFxX"));
+        input.setImeOptions(EditorInfo.IME_ACTION_DONE);
         input.setPadding(dp(16), dp(12), dp(16), dp(12));
 
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("ANC 索引")
                 .setMessage("十六进制，例如 10、1B、2E。连接后设备返回的索引会自动覆盖这里。")
                 .setView(input)
-                .setPositiveButton("保存", (dialog, which) -> {
-                    try {
-                        int value = Integer.parseInt(input.getText().toString().trim(), 16);
-                        if (value < 1 || value > 0x7F) throw new NumberFormatException();
-                        ancIndex = value;
-                        rebuildModes();
-                        updateAncUi();
-                        toast("索引已设为 0x" + hex2(ancIndex));
-                    } catch (Exception e) {
-                        toast("索引格式不正确");
-                    }
-                })
+                .setPositiveButton("保存", null)
                 .setNegativeButton("取消", null)
-                .show();
+                .create();
+        dialog.setOnShowListener(d -> {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                String raw = input.getText().toString().trim();
+                if (raw.startsWith("0x") || raw.startsWith("0X")) {
+                    raw = raw.substring(2);
+                }
+                try {
+                    int value = Integer.parseInt(raw, 16);
+                    if (value < 1 || value > 0x7F) throw new NumberFormatException();
+                    ancIndex = value;
+                    rebuildModes();
+                    updateAncUi();
+                    toast("索引已设为 0x" + hex2(ancIndex));
+                    dialog.dismiss();
+                } catch (Exception e) {
+                    input.setError("请输入 01–7F 的十六进制索引");
+                }
+            });
+            input.setOnEditorActionListener((v, actionId, event) -> {
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+                    return true;
+                }
+                return false;
+            });
+            input.setSelectAllOnFocus(true);
+            Window window = dialog.getWindow();
+            if (window != null) {
+                window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+            }
+            input.requestFocus();
+        });
+        dialog.show();
     }
 
     private static String[] modeNames(int index) {
@@ -1560,13 +1871,20 @@ public final class MainActivity extends Activity {
 
     private void updateInfo() {
         if (infoText == null) return;
+        String last = connected ? "" : "上次 ";
         StringBuilder sb = new StringBuilder();
         sb.append("名称   ").append(btName.isEmpty() ? "—" : btName).append('\n');
         sb.append("固件   ").append(version.isEmpty() ? "—" : version).append('\n');
         sb.append("协议   SPP v2 · 明文\n");
-        sb.append("模式   ").append(sceneMode >= 0 ? sceneName(sceneMode) : "—").append('\n');
-        sb.append("ANC    0x").append(hex2(ancIndex))
-                .append(ancValue >= 0 ? " · " + modeName(ancIndex, ancValue) : " · 未获取");
+        sb.append("模式   ").append(sceneMode >= 0 ? last + sceneName(sceneMode) : "—").append('\n');
+        sb.append("ANC    0x").append(hex2(ancIndex));
+        if (ancValue >= 0) {
+            sb.append(" · ").append(last).append(modeName(ancIndex, ancValue));
+        } else {
+            sb.append(" · 未获取");
+        }
+        sb.append('\n');
+        sb.append("App    ").append(appVersionName.isEmpty() ? "—" : "v" + appVersionName);
         infoText.setText(sb.toString());
     }
 
@@ -1575,7 +1893,8 @@ public final class MainActivity extends Activity {
     private void addChip(LinearLayout parent, String label, int cmd) {
         TextView chip = text(label, 10, MUTED, Typeface.BOLD);
         chip.setGravity(Gravity.CENTER);
-        chip.setPadding(dp(11), dp(7), dp(11), dp(7));
+        chip.setPadding(dp(11), dp(8), dp(11), dp(8));
+        chip.setMinHeight(dp(36));
         chip.setBackground(statefulBackground(chip, ROW, 18));
         chip.setClickable(true);
         chip.setFocusable(true);
@@ -1624,18 +1943,27 @@ public final class MainActivity extends Activity {
     private void appendLog(String tag, String message) {
         Log.d("Fit900NB", tag + "  " + message);
         if (logView == null) return;
+        boolean follow = logFollow;
         String line = timeFormat.format(new Date()) + "  " + tag + "  " + message + "\n";
         logs.append(line);
-        if (logs.length() > 14000) {
-            logs.delete(0, logs.length() - 14000);
+        if (logs.length() > LOG_LIMIT) {
+            int cut = logs.indexOf("\n", logs.length() - LOG_LIMIT);
+            logs.delete(0, cut >= 0 ? cut + 1 : logs.length() - LOG_LIMIT);
         }
         logView.setText(logs.toString());
-        logScroll.post(() -> logScroll.scrollTo(0, logView.getBottom()));
+        // Keep the user's scroll position when they are reading older frames.
+        if (follow) {
+            logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+        }
     }
 
     private void copyLog() {
         ClipboardManager manager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        manager.setPrimaryClip(ClipData.newPlainText("Fit900NB log", logs.toString()));
+        String device = selected == null
+                ? "" : "  " + safeName(selected) + " " + safeAddress(selected);
+        String header = "Fit900NB" + (appVersionName.isEmpty() ? "" : " v" + appVersionName)
+                + device + "\n----- 调试日志 -----\n";
+        manager.setPrimaryClip(ClipData.newPlainText("Fit900NB log", header + logs));
         toast("日志已复制");
     }
 
