@@ -3,7 +3,41 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Headband -->
     <path
-        android:fillColor="#5B8CFF"
-        android:pathData="M54,22c-16.6,0 -30,13.4 -30,30v22c0,5.5 4.5,10 10,10h8c2.8,0 5,-2.2 5,-5v-16c0,-2.8 -2.2,-5 -5,-5h-8v-6c0,-11 9,-20 20,-20s20,9 20,20v6h-8c-2.8,0 -5,2.2 -5,5v16c0,2.8 2.2,5 5,5h8c5.5,0 10,-4.5 10,-10v-22c0,-16.6 -13.4,-30 -30,-30z" />
+        android:fillColor="#00000000"
+        android:pathData="M34,58 C34,42 42,32 54,32 C66,32 74,42 74,58"
+        android:strokeColor="#FF6C97FF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="8" />
+
+    <!-- Thin highlight along the outer edge of the headband -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M32,58 C32,40 41,30 54,30 C67,30 76,40 76,58"
+        android:strokeColor="#FFA9C6FF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.2" />
+
+    <!-- Left earcup -->
+    <path
+        android:fillColor="#FF4D7BF0"
+        android:pathData="M34,52 C37.31,52 40,54.69 40,58 L40,74 C40,77.31 37.31,80 34,80 C30.69,80 28,77.31 28,74 L28,58 C28,54.69 30.69,52 34,52 Z" />
+
+    <!-- Right earcup -->
+    <path
+        android:fillColor="#FF4D7BF0"
+        android:pathData="M74,52 C77.31,52 80,54.69 80,58 L80,74 C80,77.31 77.31,80 74,80 C70.69,80 68,77.31 68,74 L68,58 C68,54.69 70.69,52 74,52 Z" />
+
+    <!-- Left cushion -->
+    <path
+        android:fillColor="#FF1C2D4E"
+        android:pathData="M34,58 C35.66,58 37,59.34 37,61 L37,71 C37,72.66 35.66,74 34,74 C32.34,74 31,72.66 31,71 L31,61 C31,59.34 32.34,58 34,58 Z" />
+
+    <!-- Right cushion -->
+    <path
+        android:fillColor="#FF1C2D4E"
+        android:pathData="M74,58 C75.66,58 77,59.34 77,61 L77,71 C77,72.66 75.66,74 74,74 C72.34,74 71,72.66 71,71 L71,61 C71,59.34 72.34,58 74,58 Z" />
 </vector>
