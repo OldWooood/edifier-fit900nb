@@ -21,8 +21,12 @@ jobs:
       # the removed legacy "tools" package, so install components directly.
       - name: Install SDK components
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "build-tools;36.1.0" "platforms;android-36"
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          manager="$(find "$sdk/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          echo "sdkmanager: $manager"
+          yes | "$manager" --licenses >/dev/null || true
+          "$manager" "build-tools;36.1.0" "platforms;android-36"
 
       - name: Build (includes ProtocolTest)
         run: ./build.sh
