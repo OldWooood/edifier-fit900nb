@@ -1,8 +1,8 @@
 package com.deatrg.fit900nb;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -33,11 +33,17 @@ final class Protocol {
     static final int CMD_FUNCTION = 0xD8;
     static final int CMD_DEVICE_STATE = 0xF2;
 
+    /** Shared immutable empty payload; {@link #frame} copies it, so sharing is safe. */
+    static final byte[] EMPTY = new byte[0];
+
+    private static final int MAX_PAYLOAD = 4096;
+    private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
+
     private Protocol() {
     }
 
     static byte[] frame(int cmd, byte... payload) {
-        if (payload == null) payload = new byte[0];
+        if (payload == null) payload = EMPTY;
         int len = payload.length;
         byte[] out = new byte[5 + len + 1];
         out[0] = (byte) HEADER_SEND;
@@ -61,70 +67,139 @@ final class Protocol {
     }
 
     /**
-     * Pull complete, CRC-valid frames out of a stream buffer. Incomplete trailing
-     * bytes are kept for the next read; garbage bytes are skipped.
+     * Growable receive buffer that parses frames in place. {@link #drainFrames()}
+     * returns complete CRC-valid frames, keeps incomplete trailing bytes for the
+     * next chunk, and skips garbage bytes — without copying the buffered data on
+     * every read (only the small unconsumed tail is moved to the front).
      */
-    static List<Frame> drain(ByteArrayOutputStream buffer) {
-        byte[] data = buffer.toByteArray();
-        int off = 0;
-        List<Frame> frames = new ArrayList<>();
-        while (data.length - off >= 3) {
-            int start = off;
-            while (start < data.length && (data[start] & 0xFF) != HEADER_RECV
-                    && (data[start] & 0xFF) != HEADER_RECV_OLD) {
-                start++;
-            }
-            off = start;
-            if (data.length - off < 5) break;
+    static final class Buffer {
+        byte[] data = new byte[1024];
+        int len;
 
-            int len = ((data[off + 3] & 0xFF) << 8) | (data[off + 4] & 0xFF);
-            if (len < 0 || len > 4096) {
-                off++;
-                continue;
-            }
-            int total = 5 + len + 1;
-            if (data.length - off < total) break;
-
-            int expected = data[off + total - 1] & 0xFF;
-            int actual = crcRange(data, off, off + total - 1);
-            if (expected != actual) {
-                // Not a frame boundary. Move one byte and keep looking.
-                off++;
-                continue;
-            }
-
-            byte[] payload = Arrays.copyOfRange(data, off + 5, off + 5 + len);
-            frames.add(new Frame(
-                    data[off] & 0xFF,
-                    data[off + 1] & 0xFF,
-                    data[off + 2] & 0xFF,
-                    len,
-                    payload,
-                    expected));
-            off += total;
+        void append(byte[] chunk, int count) {
+            if (count <= 0) return;
+            ensureCapacity(len + count);
+            System.arraycopy(chunk, 0, data, len, count);
+            len += count;
         }
 
+        private void ensureCapacity(int capacity) {
+            if (capacity <= data.length) return;
+            int next = data.length;
+            while (next < capacity) next *= 2;
+            byte[] bigger = new byte[next];
+            System.arraycopy(data, 0, bigger, 0, len);
+            data = bigger;
+        }
+
+        List<Frame> drainFrames() {
+            List<Frame> frames = new ArrayList<>();
+            int off = 0;
+            while (len - off >= 3) {
+                int start = off;
+                while (start < len && (data[start] & 0xFF) != HEADER_RECV
+                        && (data[start] & 0xFF) != HEADER_RECV_OLD) {
+                    start++;
+                }
+                off = start;
+                if (len - off < 5) break;
+
+                // Reject false syncs cheaply before paying for the CRC.
+                if ((data[off + 1] & 0xFF) != APP_CODE) {
+                    off++;
+                    continue;
+                }
+
+                int payloadLen = ((data[off + 3] & 0xFF) << 8) | (data[off + 4] & 0xFF);
+                if (payloadLen > MAX_PAYLOAD) {
+                    off++;
+                    continue;
+                }
+                int total = 5 + payloadLen + 1;
+                if (len - off < total) break;
+
+                int expected = data[off + total - 1] & 0xFF;
+                int actual = crcRange(data, off, off + total - 1);
+                if (expected != actual) {
+                    // Not a frame boundary. Move one byte and keep looking.
+                    off++;
+                    continue;
+                }
+
+                byte[] payload = new byte[payloadLen];
+                System.arraycopy(data, off + 5, payload, 0, payloadLen);
+                frames.add(new Frame(
+                        data[off] & 0xFF,
+                        data[off + 1] & 0xFF,
+                        data[off + 2] & 0xFF,
+                        payloadLen,
+                        payload,
+                        expected));
+                off += total;
+            }
+
+            if (off > 0) {
+                int remaining = len - off;
+                System.arraycopy(data, off, data, 0, remaining);
+                len = remaining;
+            }
+            return frames;
+        }
+    }
+
+    /** Compatibility wrapper for callers holding a {@link ByteArrayOutputStream}. */
+    static List<Frame> drain(ByteArrayOutputStream buffer) {
+        Buffer buf = new Buffer();
+        byte[] data = buffer.toByteArray();
+        buf.append(data, data.length);
+        List<Frame> frames = buf.drainFrames();
         buffer.reset();
-        if (off < data.length) buffer.write(data, off, data.length - off);
+        if (buf.len > 0) buffer.write(buf.data, 0, buf.len);
         return frames;
+    }
+
+    private static void appendHexByte(StringBuilder sb, int value) {
+        sb.append(HEX_DIGITS[(value >>> 4) & 0xF]);
+        sb.append(HEX_DIGITS[value & 0xF]);
     }
 
     static String hex(byte[] data) {
         if (data == null) return "";
         StringBuilder sb = new StringBuilder(data.length * 3);
-        for (byte b : data) {
-            if (sb.length() > 0) sb.append(' ');
-            sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
-            sb.append(Character.forDigit(b & 0xF, 16));
+        for (int i = 0; i < data.length; i++) {
+            if (i > 0) sb.append(' ');
+            appendHexByte(sb, data[i] & 0xFF);
         }
-        return sb.toString().toUpperCase();
+        return sb.toString();
+    }
+
+    /** Hex of a whole frame without allocating a copy of its raw bytes first. */
+    static String hexFrame(int header, int appCode, int cmd, byte[] payload, int crc) {
+        if (payload == null) payload = EMPTY;
+        StringBuilder sb = new StringBuilder((5 + payload.length + 1) * 3 - 1);
+        appendHexByte(sb, header & 0xFF);
+        sb.append(' ');
+        appendHexByte(sb, appCode & 0xFF);
+        sb.append(' ');
+        appendHexByte(sb, cmd & 0xFF);
+        sb.append(' ');
+        appendHexByte(sb, (payload.length >>> 8) & 0xFF);
+        sb.append(' ');
+        appendHexByte(sb, payload.length & 0xFF);
+        for (byte b : payload) {
+            sb.append(' ');
+            appendHexByte(sb, b & 0xFF);
+        }
+        sb.append(' ');
+        appendHexByte(sb, crc & 0xFF);
+        return sb.toString();
     }
 
     static String ascii(byte[] data) {
         if (data == null) return "";
         int end = data.length;
         while (end > 0 && (data[end - 1] == 0 || data[end - 1] == 0x20)) end--;
-        return new String(data, 0, end, java.nio.charset.StandardCharsets.UTF_8).trim();
+        return new String(data, 0, end, StandardCharsets.UTF_8).trim();
     }
 
     static final class Frame {

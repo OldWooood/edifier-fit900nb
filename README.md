@@ -66,14 +66,9 @@ export ANDROID_HOME="$HOME/Library/Android/sdk"
 ./build.sh
 ```
 
-默认使用：
+脚本会自动探测 SDK 里最新安装的 build-tools 和 platform（也可以用 `BT_DIR` / `PLATFORM` 覆盖、用 `ANDROID_HOME` 指定 SDK 位置）。打包前会编译并运行 `test/ProtocolTest.java`（协议分帧与载荷解析的检查），失败即停止构建。产物在 `dist/Fit900NB.apk`，同时自动生成带版本号的副本 `dist/Fit900NB-v<版本>.apk` 和对应的 `SHA256SUMS-<版本>.txt`。
 
-```text
-build-tools/36.1.0
-platforms/android-36/android.jar
-```
-
-可以通过 `BT_DIR` / `PLATFORM` 覆盖。产物在 `dist/Fit900NB.apk`。构建脚本会在本地 `keystore/` 生成并使用项目签名（该目录不提交到仓库）；GitHub Release 里的 APK 使用同一签名，方便覆盖安装。版本号和 minSdk/targetSdk 只在 `AndroidManifest.xml` 里维护，`build.sh` 不再重复写一份。
+构建脚本会在本地 `keystore/` 生成项目签名（该目录不提交到仓库）。注意：每台机器首次构建生成的 keystore 都不同，因此自行构建的 APK 与 GitHub Release 的签名不同、无法覆盖安装升级；维护者发布 Release 时必须使用同一份原始 keystore。版本号和 minSdk/targetSdk 只在 `AndroidManifest.xml` 里维护，`build.sh` 从中读取版本号并生成 `BuildConfig`。
 
 项目结构：
 
@@ -82,8 +77,11 @@ app/src/main/AndroidManifest.xml
 app/src/main/java/com/deatrg/fit900nb/MainActivity.java
 app/src/main/java/com/deatrg/fit900nb/SppClient.java
 app/src/main/java/com/deatrg/fit900nb/Protocol.java
+app/src/main/java/com/deatrg/fit900nb/Parsers.java
 app/src/main/res/...
 docs/fit900nb-protocol.md
+test/ProtocolTest.java
+.github/workflows/build.yml
 build.sh
 ```
 

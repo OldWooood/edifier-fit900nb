@@ -1,10 +1,13 @@
 <resources>
+    <!-- Theme colors mirror the BG/ACCENT constants in MainActivity.java
+         (the app builds its UI programmatically, so Java owns the palette;
+         these literals only theme the window before the first frame). -->
     <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@color/bg</item>
-        <item name="android:statusBarColor">@color/bg</item>
-        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="android:windowBackground">#0B0E14</item>
+        <item name="android:statusBarColor">#0B0E14</item>
+        <item name="android:navigationBarColor">#0B0E14</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorAccent">#5B8CFF</item>
         <item name="android:fontFamily">sans</item>
         <item name="android:windowActionModeOverlay">true</item>
     </style>

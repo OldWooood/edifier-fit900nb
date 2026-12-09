@@ -9,14 +9,17 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
@@ -31,6 +34,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.method.DigitsKeyListener;
 import android.util.Log;
@@ -41,7 +45,9 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.animation.Interpolator;
 import android.view.animation.PathInterpolator;
@@ -100,6 +106,30 @@ public final class MainActivity extends Activity {
     private static final long PANEL_OUT_ANIMATION_MS = 120L;
     private static final float PRESSED_SCALE = 0.98f;
     private static final Interpolator EASE_OUT = new PathInterpolator(0.23f, 1f, 0.32f, 1f);
+    private static final ArgbEvaluator ARGB_EVALUATOR = new ArgbEvaluator();
+    private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
+
+    private static final String PREFS_NAME = "fit900nb_prefs";
+    private static final String PREF_KEY_ANC_INDEX = "anc_index";
+    private static final String PREF_KEY_BT_REQUESTED = "bt_permission_requested";
+
+    private static final int[] QUERY_COMMANDS = {
+            Protocol.CMD_FUNCTION,
+            Protocol.CMD_ANC_QUERY,
+            Protocol.CMD_BATTERY,
+            Protocol.CMD_DEVICE_STATE,
+            Protocol.CMD_VERSION,
+            Protocol.CMD_NAME,
+            Protocol.CMD_SCENE_QUERY
+    };
+
+    private static final String[] MODES_10 = {"深度降噪", "舒适降噪", "防风噪", "环境声", "降噪关"};
+    private static final String[] MODES_1B = {"深度降噪", "舒适降噪", "宽频降噪", "防风噪", "环境声", "降噪关"};
+    private static final String[] MODES_1F = {"深度降噪", "舒适降噪", "轻度降噪", "环境声", "防风噪", "降噪关"};
+    private static final String[] MODES_2E = {"自适应降噪", "深度降噪", "舒适降噪", "防风噪", "环境声", "降噪关"};
+    private static final String[] MODES_2F = {"深度降噪", "舒适降噪", "防风噪", "环境声", "降噪关"};
+    private static final String[] MODES_DEFAULT = {"模式 1", "模式 2", "模式 3", "模式 4", "模式 5", "模式 6"};
+    private static final String[] SCENE_NAMES = {"音乐", "游戏", "空间音效"};
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final StringBuilder logs = new StringBuilder();
@@ -109,6 +139,12 @@ public final class MainActivity extends Activity {
     private final Map<View, GradientDrawable> fillDrawables = new WeakHashMap<>();
     private final Map<View, ValueAnimator> fillAnimations = new WeakHashMap<>();
     private final Map<View, ValueAnimator> textAnimations = new WeakHashMap<>();
+    private final SwitchState ancSwitch = new SwitchState();
+    private final SwitchState sceneSwitch = new SwitchState();
+
+    private float density = 1f;
+    private SharedPreferences prefs;
+    private boolean debugBuilt;
 
     private BluetoothAdapter adapter;
     private SppClient spp;
@@ -121,13 +157,8 @@ public final class MainActivity extends Activity {
     private boolean logFollow = true;
     private int queryGeneration;
     private int clientGeneration;
-    private long lastAncSwitchAt;
-    private long lastSceneSwitchAt;
     private long lastBatteryQueryAt;
-    private int ancSwitchToken;
-    private int sceneSwitchToken;
-    private int pendingAncValue = -1;
-    private int pendingSceneMode = -1;
+    private long lastDeviceScanAt = -10_000L;
     private boolean shutdownConfirmPending;
     private int shutdownConfirmToken;
     private ValueAnimator statusPulse;
@@ -168,10 +199,22 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Window window = getWindow();
-        window.setStatusBarColor(BG);
-        window.setNavigationBarColor(BG);
+        // Edge-to-edge is enforced from API 35; the theme colors cover newer
+        // versions, these calls only matter below that.
+        if (Build.VERSION.SDK_INT < 35) {
+            window.setStatusBarColor(BG);
+            window.setNavigationBarColor(BG);
+        }
 
-        adapter = BluetoothAdapter.getDefaultAdapter();
+        density = getResources().getDisplayMetrics().density;
+        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        int restoredAncIndex = prefs.getInt(PREF_KEY_ANC_INDEX, DEFAULT_ANC_INDEX);
+        ancIndex = restoredAncIndex >= 1 && restoredAncIndex <= 0x7F
+                ? restoredAncIndex : DEFAULT_ANC_INDEX;
+        btPermissionRequested = prefs.getBoolean(PREF_KEY_BT_REQUESTED, false);
+        BluetoothManager bluetoothManager =
+                (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+        adapter = bluetoothManager != null ? bluetoothManager.getAdapter() : null;
         appVersionName = appVersion();
         buildUi();
         ensureBtPermission();
@@ -226,6 +269,14 @@ public final class MainActivity extends Activity {
         queryGeneration++;
         ui.removeCallbacksAndMessages(null);
         stopStatusPulse();
+        for (ValueAnimator animator : new ArrayList<>(fillAnimations.values())) {
+            animator.cancel();
+        }
+        fillAnimations.clear();
+        for (ValueAnimator animator : new ArrayList<>(textAnimations.values())) {
+            animator.cancel();
+        }
+        textAnimations.clear();
         if (spp != null) {
             spp.close();
             spp = null;
@@ -244,10 +295,23 @@ public final class MainActivity extends Activity {
         scroll.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
         // Android 15+ draws edge-to-edge by default; keep content clear of the bars.
         scroll.setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(insets.getSystemWindowInsetLeft(),
-                    insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(),
-                    insets.getSystemWindowInsetBottom());
+            int left;
+            int top;
+            int right;
+            int bottom;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets systemBars = insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars());
+                left = systemBars.left;
+                top = systemBars.top;
+                right = systemBars.right;
+                bottom = systemBars.bottom;
+            } else {
+                left = insets.getSystemWindowInsetLeft();
+                top = insets.getSystemWindowInsetTop();
+                right = insets.getSystemWindowInsetRight();
+                bottom = insets.getSystemWindowInsetBottom();
+            }
+            view.setPadding(left, top, right, bottom);
             return insets;
         });
 
@@ -281,7 +345,7 @@ public final class MainActivity extends Activity {
         badge.setLetterSpacing(0.12f);
         badge.setPadding(dp(10), dp(6), dp(10), dp(6));
         badge.setMinWidth(dp(48));
-        badge.setMinHeight(dp(36));
+        badge.setMinHeight(dp(40));
         badge.setBackground(statefulBackground(badge, ACCENT_DIM, 20));
         badge.setContentDescription("SPP 调试面板，长按显示或隐藏");
         badge.setTooltipText("长按打开调试台");
@@ -322,7 +386,7 @@ public final class MainActivity extends Activity {
         batteryPill = text("—", 12, MUTED, Typeface.BOLD);
         batteryPill.setGravity(Gravity.CENTER);
         batteryPill.setPadding(dp(10), dp(6), dp(10), dp(6));
-        batteryPill.setMinHeight(dp(32));
+        batteryPill.setMinHeight(dp(40));
         batteryPill.setBackground(statefulBackground(batteryPill, ROW, 12));
         batteryPill.setContentDescription("电量未知，点击刷新");
         batteryPill.setTooltipText("点击刷新电量");
@@ -413,10 +477,33 @@ public final class MainActivity extends Activity {
         sceneLp.topMargin = dp(14);
         sceneCard.addView(sceneList, sceneLp);
 
-        // Debug card (hidden; long-press the SPP badge to reveal)
+        // Debug card (hidden; long-press the SPP badge to reveal). Its contents
+        // are built lazily on first show — see buildDebugCard().
         debugCard = card();
         root.addView(debugCard, cardParams(14));
         debugCard.setVisibility(View.GONE);
+
+        TextView footer = text("非官方 App · 仅供个人研究与互操作性测试",
+                9, FAINT, Typeface.NORMAL);
+        footer.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        footerLp.topMargin = dp(22);
+        root.addView(footer, footerLp);
+
+        rebuildModes();
+        updateAncUi();
+        rebuildScenes();
+        updateSceneUi();
+
+        scroll.requestFocus();
+        scroll.post(() -> scroll.scrollTo(0, 0));
+    }
+
+    /** Builds the hidden debug card contents on first use. */
+    private void buildDebugCard() {
+        if (debugBuilt) return;
+        debugBuilt = true;
         debugCard.addView(text("高级 / 调试", 16, TEXT, Typeface.BOLD));
 
         TextView infoHeader = text("设备信息", 11, MUTED, Typeface.BOLD);
@@ -440,7 +527,7 @@ public final class MainActivity extends Activity {
 
         ancIndexText = text("ANC 索引 0x" + hex2(ancIndex), 10, MUTED, Typeface.NORMAL);
         ancIndexText.setPadding(dp(8), dp(6), dp(8), dp(6));
-        ancIndexText.setMinHeight(dp(32));
+        ancIndexText.setMinHeight(dp(40));
         ancIndexText.setBackground(statefulBackground(ancIndexText, ROW, 20));
         ancIndexText.setContentDescription("修改 ANC 索引");
         ancIndexText.setOnClickListener(v -> showAncIndexDialog());
@@ -512,6 +599,7 @@ public final class MainActivity extends Activity {
         addChip(chips, "C6 版本", Protocol.CMD_VERSION);
 
         logView = mono("", 10, 0xFF9FB0C7);
+        logView.setText("", TextView.BufferType.EDITABLE);
         logView.setLineSpacing(dp(2), 1.1f);
         logView.setTextIsSelectable(false);
         logScroll = new ScrollView(this);
@@ -535,29 +623,9 @@ public final class MainActivity extends Activity {
         TextView copy = action("复制日志", false);
         copy.setOnClickListener(v -> copyLog());
         debugCard.addView(copy, btnParams(10));
-
-        TextView footer = text("非官方 App · 仅供个人研究与互操作性测试",
-                9, FAINT, Typeface.NORMAL);
-        footer.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        footerLp.topMargin = dp(22);
-        root.addView(footer, footerLp);
-
-        rebuildModes();
-        updateAncUi();
-        rebuildScenes();
-        updateSceneUi();
-
-        // The EditText would otherwise grab focus and scroll the page to the
-        // debug section as soon as the activity opens.
-        consoleInput.clearFocus();
-        scroll.requestFocus();
-        scroll.post(() -> scroll.scrollTo(0, 0));
-        scroll.postDelayed(() -> {
-            consoleInput.clearFocus();
-            scroll.scrollTo(0, 0);
-        }, 350);
+        if (logs.length() > 0) {
+            logView.setText(logs.toString(), TextView.BufferType.EDITABLE);
+        }
     }
 
     private LinearLayout card() {
@@ -687,6 +755,14 @@ public final class MainActivity extends Activity {
     }
 
     private void installPressFeedback(View view) {
+        // Clickable TextViews should be announced as buttons by screen readers.
+        view.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName("android.widget.Button");
+            }
+        });
         view.setOnTouchListener((v, event) -> {
             if (!v.isEnabled()) return false;
             switch (event.getActionMasked()) {
@@ -740,6 +816,8 @@ public final class MainActivity extends Activity {
             view.setBackground(bg(color, 14));
             return;
         }
+        ColorStateList current = fill.getColor();
+        if (current != null && current.getDefaultColor() == color) return;
         fill.setColor(color);
         view.invalidate();
     }
@@ -764,7 +842,7 @@ public final class MainActivity extends Activity {
         ValueAnimator previous = fillAnimations.remove(view);
         if (previous != null) previous.cancel();
 
-        ValueAnimator animator = ValueAnimator.ofObject(new ArgbEvaluator(), current, color);
+        ValueAnimator animator = ValueAnimator.ofObject(ARGB_EVALUATOR, current, color);
         animator.setDuration(COLOR_TRANSITION_MS);
         animator.setInterpolator(EASE_OUT);
         animator.addUpdateListener(animation ->
@@ -791,7 +869,7 @@ public final class MainActivity extends Activity {
         ValueAnimator previous = textAnimations.remove(view);
         if (previous != null) previous.cancel();
 
-        ValueAnimator animator = ValueAnimator.ofObject(new ArgbEvaluator(), current, color);
+        ValueAnimator animator = ValueAnimator.ofObject(ARGB_EVALUATOR, current, color);
         animator.setDuration(COLOR_TRANSITION_MS);
         animator.setInterpolator(EASE_OUT);
         animator.addUpdateListener(animation ->
@@ -810,7 +888,7 @@ public final class MainActivity extends Activity {
         if (spinner == null) return;
         spinner.animate().cancel();
         if (!motionEnabled()) {
-            spinner.setVisibility(View.GONE);
+            spinner.setVisibility(show ? View.VISIBLE : View.GONE);
             spinner.setAlpha(1f);
             return;
         }
@@ -863,7 +941,7 @@ public final class MainActivity extends Activity {
     }
 
     private int dp(float value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+        return Math.round(value * density);
     }
 
     private void applyContentWidth(LinearLayout root) {
@@ -873,17 +951,12 @@ public final class MainActivity extends Activity {
     }
 
     private String appVersion() {
-        try {
-            String name = getPackageManager()
-                    .getPackageInfo(getPackageName(), 0).versionName;
-            return name == null ? "" : name;
-        } catch (Exception e) {
-            return "";
-        }
+        return BuildConfig.VERSION_NAME == null ? "" : BuildConfig.VERSION_NAME;
     }
 
     private static String hex2(int value) {
-        return String.format(Locale.US, "%02X", value & 0xFF);
+        int v = value & 0xFF;
+        return new String(new char[]{HEX_DIGITS[(v >>> 4) & 0xF], HEX_DIGITS[v & 0xF]});
     }
 
     // ------------------------------------------------------------ devices
@@ -902,6 +975,9 @@ public final class MainActivity extends Activity {
                 return;
             }
             btPermissionRequested = true;
+            if (prefs != null) {
+                prefs.edit().putBoolean(PREF_KEY_BT_REQUESTED, true).apply();
+            }
             requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, REQ_BT);
         }
     }
@@ -918,13 +994,19 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void showPermissionDeniedUi() {
-        statusText.setText("需要蓝牙权限");
+    /** Shared "cannot connect right now" state for the connection card. */
+    private void showUnavailable(String title, String subtitle, int settingsModeValue) {
+        statusText.setText(title);
+        deviceText.setText(subtitle);
         setStatusDot(AMBER, false);
-        deviceText.setText("请允许“附近的设备”权限后重试");
         setConnectAvailable(false);
+        setSettingsButtonMode(settingsModeValue);
+    }
+
+    private void showPermissionDeniedUi() {
         boolean canAsk = shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT);
-        setSettingsButtonMode(canAsk ? SETTINGS_PERMISSION : SETTINGS_APP);
+        showUnavailable("需要蓝牙权限", "请允许“附近的设备”权限后重试",
+                canAsk ? SETTINGS_PERMISSION : SETTINGS_APP);
         if (!canAsk) {
             showPermissionSettingsDialog();
         } else {
@@ -946,34 +1028,28 @@ public final class MainActivity extends Activity {
 
     private void refreshTargetDevice() {
         if (connected || connecting) return;
+        // onCreate/onResume/onWindowFocusChanged can all fire back-to-back;
+        // scanning bonded devices involves a binder call per device.
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastDeviceScanAt < 500) return;
+        lastDeviceScanAt = now;
 
         if (adapter == null) {
             selected = null;
-            statusText.setText("蓝牙不可用");
-            deviceText.setText("这台设备不支持蓝牙");
-            setStatusDot(AMBER, false);
-            setConnectAvailable(false);
-            setSettingsButtonMode(SETTINGS_BLUETOOTH);
+            showUnavailable("蓝牙不可用", "这台设备不支持蓝牙", SETTINGS_BLUETOOTH);
             return;
         }
         if (!hasBtPermission()) {
             selected = null;
-            statusText.setText("需要蓝牙权限");
-            deviceText.setText("请允许“附近的设备”权限");
-            setStatusDot(AMBER, false);
-            setConnectAvailable(false);
             boolean canAsk = shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT);
-            setSettingsButtonMode(canAsk ? SETTINGS_PERMISSION : SETTINGS_APP);
+            showUnavailable("需要蓝牙权限", "请允许“附近的设备”权限",
+                    canAsk ? SETTINGS_PERMISSION : SETTINGS_APP);
             return;
         }
         try {
             if (!adapter.isEnabled()) {
                 selected = null;
-                statusText.setText("蓝牙未开启");
-                deviceText.setText("请先打开系统蓝牙");
-                setStatusDot(AMBER, false);
-                setConnectAvailable(false);
-                setSettingsButtonMode(SETTINGS_BLUETOOTH);
+                showUnavailable("蓝牙未开启", "请先打开系统蓝牙", SETTINGS_BLUETOOTH);
                 return;
             }
             BluetoothDevice found = null;
@@ -1000,11 +1076,7 @@ public final class MainActivity extends Activity {
             }
         } catch (SecurityException e) {
             selected = null;
-            statusText.setText("需要蓝牙权限");
-            deviceText.setText("无法读取已配对设备");
-            setStatusDot(AMBER, false);
-            setConnectAvailable(false);
-            setSettingsButtonMode(SETTINGS_APP);
+            showUnavailable("需要蓝牙权限", "无法读取已配对设备", SETTINGS_APP);
         }
     }
 
@@ -1117,13 +1189,13 @@ public final class MainActivity extends Activity {
         ancValue = -1;
         sceneMode = -1;
         sceneMenu = -1;
-        lastAncSwitchAt = 0;
-        lastSceneSwitchAt = 0;
+        ancSwitch.lastSwitchAt = 0;
+        sceneSwitch.lastSwitchAt = 0;
         lastBatteryQueryAt = 0;
-        ancSwitchToken++;
-        sceneSwitchToken++;
-        pendingAncValue = -1;
-        pendingSceneMode = -1;
+        ancSwitch.token++;
+        sceneSwitch.token++;
+        ancSwitch.pendingValue = -1;
+        sceneSwitch.pendingValue = -1;
         showAncSpinner(false);
         showSceneSpinner(false);
         setModeButtonsEnabled(true);
@@ -1205,13 +1277,13 @@ public final class MainActivity extends Activity {
             animateAlpha(connectButton, 1f);
             appendLog("SYS", message);
             setBatteryVisible(false);
-            ancSwitchToken++;
-            pendingAncValue = -1;
+            ancSwitch.token++;
+            ancSwitch.pendingValue = -1;
             showAncSpinner(false);
             setModeButtonsEnabled(true);
             updateAncUi();
-            sceneSwitchToken++;
-            pendingSceneMode = -1;
+            sceneSwitch.token++;
+            sceneSwitch.pendingValue = -1;
             showSceneSpinner(false);
             setSceneButtonsEnabled(true);
             updateSceneUi();
@@ -1256,6 +1328,7 @@ public final class MainActivity extends Activity {
     private void toggleDebugCard() {
         if (debugCard == null) return;
         boolean show = debugCard.getVisibility() != View.VISIBLE;
+        if (show) buildDebugCard();
         debugCard.animate().cancel();
 
         if (!motionEnabled()) {
@@ -1300,20 +1373,11 @@ public final class MainActivity extends Activity {
             return;
         }
         final int generation = ++queryGeneration;
-        final int[] commands = {
-                Protocol.CMD_FUNCTION,
-                Protocol.CMD_ANC_QUERY,
-                Protocol.CMD_BATTERY,
-                Protocol.CMD_DEVICE_STATE,
-                Protocol.CMD_VERSION,
-                Protocol.CMD_NAME,
-                Protocol.CMD_SCENE_QUERY
-        };
-        for (int i = 0; i < commands.length; i++) {
-            final int cmd = commands[i];
+        for (int i = 0; i < QUERY_COMMANDS.length; i++) {
+            final int cmd = QUERY_COMMANDS[i];
             ui.postDelayed(() -> {
                 if (connected && generation == queryGeneration) {
-                    sendCommand(cmd, new byte[0]);
+                    sendCommand(cmd, Protocol.EMPTY);
                 }
             }, 180L + i * 330L);
         }
@@ -1327,9 +1391,12 @@ public final class MainActivity extends Activity {
         long now = SystemClock.elapsedRealtime();
         if (now - lastBatteryQueryAt < BATTERY_QUERY_COOLDOWN_MS) return;
         lastBatteryQueryAt = now;
-        sendCommand(Protocol.CMD_BATTERY, new byte[0]);
+        sendCommand(Protocol.CMD_BATTERY, Protocol.EMPTY);
+        final int generation = queryGeneration;
         ui.postDelayed(() -> {
-            if (connected) sendCommand(Protocol.CMD_DEVICE_STATE, new byte[0]);
+            if (connected && generation == queryGeneration) {
+                sendCommand(Protocol.CMD_DEVICE_STATE, Protocol.EMPTY);
+            }
         }, 260);
     }
 
@@ -1357,7 +1424,7 @@ public final class MainActivity extends Activity {
         shutdownButton.setEnabled(false);
         animateAlpha(shutdownButton, 0.6f);
         shutdownButton.setText("正在关机…");
-        sendCommand(Protocol.CMD_SHUTDOWN, new byte[0]);
+        sendCommand(Protocol.CMD_SHUTDOWN, Protocol.EMPTY);
         appendLog("SYS", "已发送关机命令");
         toast("关机命令已发送");
 
@@ -1377,7 +1444,7 @@ public final class MainActivity extends Activity {
     }
 
     private void queryAnc() {
-        if (connected) sendCommand(Protocol.CMD_ANC_QUERY, new byte[0]);
+        if (connected) sendCommand(Protocol.CMD_ANC_QUERY, Protocol.EMPTY);
     }
 
     private void sendCommand(int cmd, byte[] payload) {
@@ -1393,7 +1460,8 @@ public final class MainActivity extends Activity {
     // --------------------------------------------------------------- frames
 
     private void handleFrame(Protocol.Frame frame) {
-        appendLog("RX", Protocol.hex(frame.raw()));
+        appendLog("RX", Protocol.hexFrame(
+                frame.header, frame.appCode, frame.cmd, frame.payload, frame.crc));
         switch (frame.cmd) {
             case Protocol.CMD_BATTERY:
                 parseBatteryD0(frame.payload);
@@ -1409,7 +1477,7 @@ public final class MainActivity extends Activity {
                 // Raw D8 payload is already visible in the debug log.
                 break;
             case Protocol.CMD_VERSION:
-                version = parseVersion(frame.payload);
+                version = Parsers.version(frame.payload);
                 updateInfo();
                 break;
             case Protocol.CMD_NAME:
@@ -1429,55 +1497,19 @@ public final class MainActivity extends Activity {
     }
 
     private void parseBatteryD0(byte[] payload) {
-        if (payload.length == 0) return;
-        int value = payload[0] & 0xFF;
-        int percent;
-        boolean isCharging = charging;
-        if (value <= 100) {
-            percent = value;
-        } else {
-            percent = value & 0x7F;
-            isCharging = (value & 0x80) != 0;
-        }
-        if (percent <= 100) {
-            setBattery(percent, isCharging);
-        }
+        Parsers.Battery result = Parsers.batteryD0(payload, charging);
+        if (result != null) setBattery(result.percent, result.charging);
     }
 
     private void parseDeviceState(byte[] payload) {
-        if (payload.length < 4) return;
-
-        int type = payload[0] & 0xFF;
-        boolean isCharging = payload.length > 4 && (payload[4] & 0x0F) == 1;
-
-        if (type == 4) {
-            int percent = payload[3] & 0xFF;
-            if (percent <= 100) {
-                setBattery(percent, isCharging);
-            }
-            return;
-        }
-
-        int left = payload[1] & 0xFF;
-        int right = payload[2] & 0xFF;
-        int box = payload[3] & 0xFF;
-        if (left <= 100 && right <= 100 && (left > 0 || right > 0)) {
-            setBattery(Math.max(left, right), isCharging);
-        } else if (box <= 100 && box > 0) {
-            setBattery(box, isCharging);
-        }
+        Parsers.Battery result = Parsers.deviceState(payload);
+        if (result != null) setBattery(result.percent, result.charging);
     }
 
     private void setBattery(int percent, boolean isCharging) {
         batteryPercent = Math.max(0, Math.min(100, percent));
         charging = isCharging;
-        if (batteryPill != null) {
-            batteryPill.setText(batteryPercent + "%" + (isCharging ? " ⚡" : ""));
-            batteryPill.setContentDescription("电量 " + batteryPercent + "%"
-                    + (isCharging ? "，充电中" : "") + "，点击刷新");
-            animateTextColor(batteryPill, Color.WHITE);
-            animateFillColor(batteryPill, ACCENT_DIM);
-        }
+        updateBatteryUi();
     }
 
     private void updateBatteryUi() {
@@ -1497,67 +1529,62 @@ public final class MainActivity extends Activity {
     }
 
     private void parseAnc(byte[] payload) {
-        if (payload.length == 0) return;
-        int index = ancIndex;
-        int value = -1;
-
-        if (payload.length >= 2) {
-            int a = payload[0] & 0xFF;
-            int b = payload[1] & 0xFF;
-            if (a >= 1 && a <= 0x7F && b <= 0x0F) {
-                index = a;
-                value = b;
-            } else {
-                value = a;
-            }
-        } else {
-            value = payload[0] & 0xFF;
-        }
+        Parsers.Anc parsed = Parsers.anc(payload);
+        if (parsed == null) return;
 
         // Ignore a query response that races an in-flight set; otherwise the
         // old value briefly flips the highlight back before the device applies
         // the new mode.
-        if (pendingAncValue >= 0 && value != pendingAncValue) return;
-        if (index <= 0) index = DEFAULT_ANC_INDEX;
-        if (index != ancIndex) {
-            ancIndex = index;
+        if (ancSwitch.pendingValue >= 0 && parsed.value != ancSwitch.pendingValue) return;
+        if (parsed.index > 0 && parsed.index != ancIndex) {
+            ancIndex = parsed.index;
             rebuildModes();
+            saveAncIndex();
         }
-        if (pendingAncValue >= 0) pendingAncValue = -1;
-        ancValue = value;
+        ancSwitch.pendingValue = -1;
+        ancValue = parsed.value;
         updateAncUi();
     }
 
     private void parseScene(byte[] payload) {
-        if (payload.length == 0) return;
-        int mode = payload[0] & 0xFF;
-        int menu = payload.length > 1 ? payload[1] & 0xFF : -1;
-        if (pendingSceneMode >= 0) {
-            if (mode != pendingSceneMode) return;
-            pendingSceneMode = -1;
+        Parsers.Scene parsed = Parsers.scene(payload);
+        if (parsed == null) return;
+        if (sceneSwitch.pendingValue >= 0) {
+            if (parsed.mode != sceneSwitch.pendingValue) return;
+            sceneSwitch.pendingValue = -1;
         }
-        sceneMode = mode;
-        sceneMenu = menu;
+        sceneMode = parsed.mode;
+        sceneMenu = parsed.menu;
         updateSceneUi();
     }
 
-    private String parseVersion(byte[] payload) {
-        if (payload.length == 0) return "";
-        boolean ascii = true;
-        for (byte b : payload) {
-            int c = b & 0xFF;
-            if (c < 0x20 || c > 0x7E) {
-                ascii = false;
-                break;
-            }
+    private void saveAncIndex() {
+        if (prefs != null) {
+            prefs.edit().putInt(PREF_KEY_ANC_INDEX, ancIndex).apply();
         }
-        if (ascii) return Protocol.ascii(payload);
-        StringBuilder sb = new StringBuilder("V");
-        for (int i = 0; i < payload.length; i++) {
-            if (i > 0) sb.append('.');
-            sb.append(payload[i] & 0xFF);
-        }
-        return sb.toString();
+    }
+
+    /**
+     * Shared follow-up schedule for ANC/scene switches: resend once (some
+     * firmware needs a second write), re-query mid-way, then unlock and query
+     * again at cooldown end. Every step is dropped once a newer switch (or a
+     * disconnect/reconnect, which bumps the token) supersedes this one.
+     */
+    private void scheduleSwitchSequence(SwitchState state, int token, int pendingValue,
+                                        long retryDelayMs, long queryDelayMs, long finishDelayMs,
+                                        Runnable resend, Runnable query, Runnable finish) {
+        ui.postDelayed(() -> {
+            if (token == state.token && state.pendingValue == pendingValue) resend.run();
+        }, retryDelayMs);
+        ui.postDelayed(() -> {
+            if (token == state.token) query.run();
+        }, queryDelayMs);
+        ui.postDelayed(() -> {
+            if (token != state.token) return;
+            state.pendingValue = -1;
+            finish.run();
+            query.run();
+        }, finishDelayMs);
     }
 
     // ------------------------------------------------------------- ANC UI
@@ -1585,21 +1612,28 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void createModeButton(LinearLayout row, int value, String name, boolean lastInRow) {
+    /** Shared builder for the ANC mode grid and the scene row buttons. */
+    private TextView gridButton(String name, boolean lastInRow,
+                                View.OnClickListener listener, ViewGroup parent) {
         TextView button = text(name, 12, TEXT, Typeface.BOLD);
         button.setGravity(Gravity.CENTER);
         button.setPadding(dp(9), dp(10), dp(9), dp(10));
-        button.setMinHeight(dp(44));
+        button.setMinHeight(dp(48));
         button.setBackground(statefulBackground(button, ROW, 12));
         button.setClickable(true);
         button.setFocusable(true);
-        button.setOnClickListener(v -> setAnc(value));
+        button.setOnClickListener(listener);
         installPressFeedback(button);
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lp.setMargins(0, 0, lastInRow ? 0 : dp(6), 0);
-        row.addView(button, lp);
+        parent.addView(button, lp);
+        return button;
+    }
+
+    private void createModeButton(LinearLayout row, int value, String name, boolean lastInRow) {
+        TextView button = gridButton(name, lastInRow, v -> setAnc(value), row);
         modeRows.add(new ModeRow(value, button));
     }
 
@@ -1607,8 +1641,10 @@ public final class MainActivity extends Activity {
         if (ancCurrent == null) return;
         String prefix = connected ? "当前：" : "上次：";
         ancCurrent.setText(ancValue >= 0 ? prefix + modeName(ancIndex, ancValue) : "未获取");
-        ancIndexText.setText("ANC 索引 0x" + hex2(ancIndex));
-        ancIndexText.setContentDescription("ANC 索引 0x" + hex2(ancIndex) + "，点击修改");
+        if (ancIndexText != null) {
+            ancIndexText.setText("ANC 索引 0x" + hex2(ancIndex));
+            ancIndexText.setContentDescription("ANC 索引 0x" + hex2(ancIndex) + "，点击修改");
+        }
 
         for (ModeRow row : modeRows) {
             boolean applied = row.value == ancValue;
@@ -1630,12 +1666,12 @@ public final class MainActivity extends Activity {
         // for another 2.2 seconds just to send the same command again.
         if (value == ancValue) return;
         long now = SystemClock.elapsedRealtime();
-        if (now - lastAncSwitchAt < ANC_SWITCH_COOLDOWN_MS) return;
-        lastAncSwitchAt = now;
+        if (now - ancSwitch.lastSwitchAt < ANC_SWITCH_COOLDOWN_MS) return;
+        ancSwitch.lastSwitchAt = now;
 
-        final int token = ++ancSwitchToken;
+        final int token = ++ancSwitch.token;
         final int index = ancIndex;
-        pendingAncValue = value;
+        ancSwitch.pendingValue = value;
         sendCommand(Protocol.CMD_ANC_SET, new byte[]{(byte) index, (byte) value});
         ancValue = value;
         updateAncUi();
@@ -1643,24 +1679,15 @@ public final class MainActivity extends Activity {
         showAncSpinner(true);
 
         // Some firmware needs a second write after switching from OFF.
-        ui.postDelayed(() -> {
-            if (token == ancSwitchToken && pendingAncValue == value) {
-                sendCommand(Protocol.CMD_ANC_SET, new byte[]{(byte) index, (byte) value});
-            }
-        }, 1000);
-
-        ui.postDelayed(() -> {
-            if (token == ancSwitchToken) queryAnc();
-        }, 1400);
-
-        ui.postDelayed(() -> {
-            if (token != ancSwitchToken) return;
-            pendingAncValue = -1;
-            showAncSpinner(false);
-            setModeButtonsEnabled(true);
-            updateAncUi();
-            queryAnc();
-        }, ANC_SWITCH_COOLDOWN_MS);
+        scheduleSwitchSequence(ancSwitch, token, value,
+                1000L, 1400L, ANC_SWITCH_COOLDOWN_MS,
+                () -> sendCommand(Protocol.CMD_ANC_SET, new byte[]{(byte) index, (byte) value}),
+                this::queryAnc,
+                () -> {
+                    showAncSpinner(false);
+                    setModeButtonsEnabled(true);
+                    updateAncUi();
+                });
     }
 
     private void setModeButtonsEnabled(boolean enabled) {
@@ -1684,27 +1711,13 @@ public final class MainActivity extends Activity {
         if (sceneList == null) return;
         sceneList.removeAllViews();
         sceneRows.clear();
-        String[] names = {"音乐", "游戏", "空间音效"};
-        for (int i = 0; i < names.length; i++) {
-            createSceneButton(i, names[i], i == names.length - 1);
+        for (int i = 0; i < SCENE_NAMES.length; i++) {
+            createSceneButton(i, SCENE_NAMES[i], i == SCENE_NAMES.length - 1);
         }
     }
 
     private void createSceneButton(int mode, String name, boolean last) {
-        TextView button = text(name, 12, TEXT, Typeface.BOLD);
-        button.setGravity(Gravity.CENTER);
-        button.setPadding(dp(9), dp(10), dp(9), dp(10));
-        button.setMinHeight(dp(44));
-        button.setBackground(statefulBackground(button, ROW, 12));
-        button.setClickable(true);
-        button.setFocusable(true);
-        button.setOnClickListener(v -> setScene(mode));
-        installPressFeedback(button);
-
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(0, 0, last ? 0 : dp(6), 0);
-        sceneList.addView(button, lp);
+        TextView button = gridButton(name, last, v -> setScene(mode), sceneList);
         sceneRows.add(new SceneRow(mode, button));
     }
 
@@ -1730,35 +1743,26 @@ public final class MainActivity extends Activity {
         }
         if (mode == sceneMode) return;
         long now = SystemClock.elapsedRealtime();
-        if (now - lastSceneSwitchAt < SCENE_SWITCH_COOLDOWN_MS) return;
-        lastSceneSwitchAt = now;
+        if (now - sceneSwitch.lastSwitchAt < SCENE_SWITCH_COOLDOWN_MS) return;
+        sceneSwitch.lastSwitchAt = now;
 
-        final int token = ++sceneSwitchToken;
-        pendingSceneMode = mode;
+        final int token = ++sceneSwitch.token;
+        sceneSwitch.pendingValue = mode;
         sendCommand(Protocol.CMD_SCENE_SET, new byte[]{(byte) mode});
         sceneMode = mode;
         updateSceneUi();
         setSceneButtonsEnabled(false);
         showSceneSpinner(true);
 
-        ui.postDelayed(() -> {
-            if (token == sceneSwitchToken && pendingSceneMode == mode) {
-                sendCommand(Protocol.CMD_SCENE_SET, new byte[]{(byte) mode});
-            }
-        }, 700);
-
-        ui.postDelayed(() -> {
-            if (token == sceneSwitchToken) sendCommand(Protocol.CMD_SCENE_QUERY, new byte[0]);
-        }, 900);
-
-        ui.postDelayed(() -> {
-            if (token != sceneSwitchToken) return;
-            pendingSceneMode = -1;
-            showSceneSpinner(false);
-            setSceneButtonsEnabled(true);
-            updateSceneUi();
-            sendCommand(Protocol.CMD_SCENE_QUERY, new byte[0]);
-        }, SCENE_SWITCH_COOLDOWN_MS);
+        scheduleSwitchSequence(sceneSwitch, token, mode,
+                700L, 900L, SCENE_SWITCH_COOLDOWN_MS,
+                () -> sendCommand(Protocol.CMD_SCENE_SET, new byte[]{(byte) mode}),
+                () -> sendCommand(Protocol.CMD_SCENE_QUERY, Protocol.EMPTY),
+                () -> {
+                    showSceneSpinner(false);
+                    setSceneButtonsEnabled(true);
+                    updateSceneUi();
+                });
     }
 
     private void setSceneButtonsEnabled(boolean enabled) {
@@ -1777,16 +1781,8 @@ public final class MainActivity extends Activity {
     }
 
     private static String sceneName(int mode) {
-        switch (mode) {
-            case 0:
-                return "音乐";
-            case 1:
-                return "游戏";
-            case 2:
-                return "空间音效";
-            default:
-                return "模式 " + mode;
-        }
+        if (mode >= 0 && mode < SCENE_NAMES.length) return SCENE_NAMES[mode];
+        return "模式 " + mode;
     }
 
     private void showAncIndexDialog() {
@@ -1821,6 +1817,7 @@ public final class MainActivity extends Activity {
                     int value = Integer.parseInt(raw, 16);
                     if (value < 1 || value > 0x7F) throw new NumberFormatException();
                     ancIndex = value;
+                    saveAncIndex();
                     rebuildModes();
                     updateAncUi();
                     toast("索引已设为 0x" + hex2(ancIndex));
@@ -1849,17 +1846,17 @@ public final class MainActivity extends Activity {
     private static String[] modeNames(int index) {
         switch (index) {
             case 0x10:
-                return new String[]{"深度降噪", "舒适降噪", "防风噪", "环境声", "降噪关"};
+                return MODES_10;
             case 0x1B:
-                return new String[]{"深度降噪", "舒适降噪", "宽频降噪", "防风噪", "环境声", "降噪关"};
+                return MODES_1B;
             case 0x1F:
-                return new String[]{"深度降噪", "舒适降噪", "轻度降噪", "环境声", "防风噪", "降噪关"};
+                return MODES_1F;
             case 0x2E:
-                return new String[]{"自适应降噪", "深度降噪", "舒适降噪", "防风噪", "环境声", "降噪关"};
+                return MODES_2E;
             case 0x2F:
-                return new String[]{"深度降噪", "舒适降噪", "防风噪", "环境声", "降噪关"};
+                return MODES_2F;
             default:
-                return new String[]{"模式 1", "模式 2", "模式 3", "模式 4", "模式 5", "模式 6"};
+                return MODES_DEFAULT;
         }
     }
 
@@ -1894,11 +1891,11 @@ public final class MainActivity extends Activity {
         TextView chip = text(label, 10, MUTED, Typeface.BOLD);
         chip.setGravity(Gravity.CENTER);
         chip.setPadding(dp(11), dp(8), dp(11), dp(8));
-        chip.setMinHeight(dp(36));
+        chip.setMinHeight(dp(40));
         chip.setBackground(statefulBackground(chip, ROW, 18));
         chip.setClickable(true);
         chip.setFocusable(true);
-        chip.setOnClickListener(v -> sendCommand(cmd, new byte[0]));
+        chip.setOnClickListener(v -> sendCommand(cmd, Protocol.EMPTY));
         installPressFeedback(chip);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1907,6 +1904,7 @@ public final class MainActivity extends Activity {
     }
 
     private void sendConsole() {
+        if (consoleInput == null) return;
         String raw = consoleInput.getText().toString().trim();
         if (raw.isEmpty()) return;
 
@@ -1941,18 +1939,23 @@ public final class MainActivity extends Activity {
     }
 
     private void appendLog(String tag, String message) {
-        Log.d("Fit900NB", tag + "  " + message);
-        if (logView == null) return;
-        boolean follow = logFollow;
+        if (BuildConfig.DEBUG) Log.d("Fit900NB", tag + "  " + message);
         String line = timeFormat.format(new Date()) + "  " + tag + "  " + message + "\n";
         logs.append(line);
+        int cut = 0;
         if (logs.length() > LOG_LIMIT) {
-            int cut = logs.indexOf("\n", logs.length() - LOG_LIMIT);
-            logs.delete(0, cut >= 0 ? cut + 1 : logs.length() - LOG_LIMIT);
+            int newline = logs.indexOf("\n", logs.length() - LOG_LIMIT);
+            cut = newline >= 0 ? newline + 1 : logs.length() - LOG_LIMIT;
+            logs.delete(0, cut);
         }
-        logView.setText(logs.toString());
+        // The debug card is built lazily; before that the buffer above is the
+        // only copy, and buildDebugCard() seeds the view from it.
+        if (logView == null) return;
+        Editable text = (Editable) logView.getText();
+        if (cut > 0 && text.length() >= cut) text.delete(0, cut);
+        text.append(line);
         // Keep the user's scroll position when they are reading older frames.
-        if (follow) {
+        if (logFollow) {
             logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
         }
     }
@@ -1969,6 +1972,13 @@ public final class MainActivity extends Activity {
 
     private void toast(String message) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    /** Cooldown/token/pending state for one kind of mode switch (ANC or scene). */
+    private static final class SwitchState {
+        int token;
+        int pendingValue = -1;
+        long lastSwitchAt;
     }
 
     private static final class ModeRow {

@@ -4,14 +4,22 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
-/** Minimal blocking SPP client. All callbacks arrive on a background thread. */
+/**
+ * Minimal blocking SPP client. All callbacks arrive on a background thread;
+ * writes run on a dedicated daemon writer thread so callers (the UI thread)
+ * never block on socket I/O. One instance serves one connection attempt —
+ * after {@link #close()} it is not reused.
+ */
 final class SppClient {
     interface Listener {
         void onState(String state, String message);
@@ -21,6 +29,10 @@ final class SppClient {
         void onLog(String message);
     }
 
+    private interface SocketAttempt {
+        BluetoothSocket create() throws Exception;
+    }
+
     private static final UUID SPP_UUID =
             UUID.fromString("EDF00000-EDFE-DFED-FEDF-EDFEDFEDFEDF");
 
@@ -28,13 +40,19 @@ final class SppClient {
     private final BluetoothDevice device;
     private final Listener listener;
     private final Object lock = new Object();
+    private final ExecutorService writer = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "fit900nb-write");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private volatile boolean running;
     private volatile BluetoothSocket socket;
+    /** Socket currently inside connect(); tracked so close() can abort it. */
+    private volatile BluetoothSocket pendingSocket;
+    private volatile IOException lastConnectError;
     private volatile InputStream input;
     private volatile OutputStream output;
-    private Thread connectThread;
-    private Thread readThread;
 
     SppClient(BluetoothAdapter adapter, BluetoothDevice device, Listener listener) {
         this.adapter = adapter;
@@ -43,10 +61,33 @@ final class SppClient {
     }
 
     void connect() {
-        if (running) return;
-        running = true;
-        connectThread = new Thread(this::doConnect, "fit900nb-connect");
-        connectThread.start();
+        synchronized (lock) {
+            if (running) return;
+            running = true;
+        }
+        new Thread(this::doConnect, "fit900nb-connect").start();
+    }
+
+    /** Try one connection strategy; returns the connected socket or null. */
+    private BluetoothSocket tryConnect(SocketAttempt attempt) {
+        if (!running) return null;
+        BluetoothSocket s = null;
+        try {
+            s = attempt.create();
+            pendingSocket = s;
+            s.connect();
+            return s;
+        } catch (Exception e) {
+            Throwable cause = e;
+            if (e instanceof InvocationTargetException && e.getCause() != null) {
+                cause = e.getCause();
+            }
+            lastConnectError = cause instanceof IOException
+                    ? (IOException) cause : new IOException(cause);
+            closeQuietly(s);
+            if (pendingSocket == s) pendingSocket = null;
+            return null;
+        }
     }
 
     private void doConnect() {
@@ -56,55 +97,30 @@ final class SppClient {
         } catch (SecurityException ignored) {
         }
 
-        BluetoothSocket s = null;
-        IOException last = null;
-
         // Primary path: the service record Edifier advertises.
-        if (running) {
-            try {
-                s = device.createRfcommSocketToServiceRecord(SPP_UUID);
-                s.connect();
-            } catch (IOException | SecurityException e) {
-                last = e instanceof IOException ? (IOException) e : new IOException(e);
-                closeQuietly(s);
-                s = null;
-            }
-        }
-
+        BluetoothSocket s = tryConnect(() -> device.createRfcommSocketToServiceRecord(SPP_UUID));
         // Fallback 1: insecure service record.
-        if (s == null && running) {
-            try {
-                s = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
-                s.connect();
-            } catch (IOException | SecurityException e) {
-                last = e instanceof IOException ? (IOException) e : new IOException(e);
-                closeQuietly(s);
-                s = null;
-            }
+        if (s == null) {
+            s = tryConnect(() -> device.createInsecureRfcommSocketToServiceRecord(SPP_UUID));
         }
-
         // Fallback 2: direct RFCOMM channel 1.
-        if (s == null && running) {
-            try {
+        if (s == null) {
+            s = tryConnect(() -> {
                 Method m = device.getClass().getMethod("createRfcommSocket", int.class);
-                s = (BluetoothSocket) m.invoke(device, 1);
-                s.connect();
-            } catch (Exception e) {
-                if (e instanceof IOException) last = (IOException) e;
-                else last = new IOException(e);
-                closeQuietly(s);
-                s = null;
-            }
+                return (BluetoothSocket) m.invoke(device, 1);
+            });
         }
 
         if (s == null) {
             if (!running) return;
             running = false;
-            listener.onState("disconnected", "连接失败：" + (last == null ? "未知错误" : safeMessage(last)));
+            writer.shutdown();
+            listener.onState("disconnected", "连接失败："
+                    + (lastConnectError == null ? "未知错误" : safeMessage(lastConnectError)));
             return;
         }
         if (!running) {
-            closeQuietly(s);
+            close();
             return;
         }
 
@@ -112,9 +128,11 @@ final class SppClient {
             synchronized (lock) {
                 if (!running) {
                     closeQuietly(s);
+                    if (pendingSocket == s) pendingSocket = null;
                     return;
                 }
                 socket = s;
+                if (pendingSocket == s) pendingSocket = null;
                 input = s.getInputStream();
                 output = s.getOutputStream();
             }
@@ -126,9 +144,11 @@ final class SppClient {
                     input = null;
                     output = null;
                 }
+                if (pendingSocket == s) pendingSocket = null;
             }
             if (!running) return;
             running = false;
+            writer.shutdown();
             listener.onState("disconnected", "获取数据流失败：" + safeMessage(e));
             return;
         }
@@ -138,12 +158,11 @@ final class SppClient {
             return;
         }
         listener.onState("connected", "SPP 已连接");
-        readThread = new Thread(this::readLoop, "fit900nb-read");
-        readThread.start();
+        new Thread(this::readLoop, "fit900nb-read").start();
     }
 
     private void readLoop() {
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        Protocol.Buffer buffer = new Protocol.Buffer();
         byte[] chunk = new byte[1024];
         try {
             while (running) {
@@ -152,8 +171,8 @@ final class SppClient {
                 int n = in.read(chunk);
                 if (n < 0) break;
                 if (n == 0) continue;
-                buffer.write(chunk, 0, n);
-                for (Protocol.Frame frame : Protocol.drain(buffer)) {
+                buffer.append(chunk, n);
+                for (Protocol.Frame frame : buffer.drainFrames()) {
                     listener.onFrame(frame);
                 }
             }
@@ -173,41 +192,51 @@ final class SppClient {
                     output = null;
                 }
             }
-            if (notify) listener.onState("disconnected", "连接已断开");
+            if (notify) {
+                writer.shutdown();
+                listener.onState("disconnected", "连接已断开");
+            }
         }
     }
 
+    /** Enqueues a write on the writer thread; returns immediately. */
     void send(byte[] data) {
-        OutputStream out = output;
-        if (!running || out == null) {
+        if (data == null || !running || output == null) {
             listener.onLog("未连接，无法发送");
             return;
         }
+        final byte[] payload = data.clone();
         try {
-            synchronized (this) {
-                out.write(data);
-                out.flush();
-            }
-        } catch (IOException e) {
-            listener.onLog("发送失败：" + safeMessage(e));
-            if (close()) listener.onState("disconnected", "连接已断开");
+            writer.execute(() -> {
+                OutputStream out = output;
+                if (out == null || !running) return;
+                try {
+                    out.write(payload);
+                    out.flush();
+                } catch (IOException | RuntimeException e) {
+                    listener.onLog("发送失败：" + safeMessage(e));
+                    if (close()) listener.onState("disconnected", "连接已断开");
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            listener.onLog("未连接，无法发送");
         }
     }
 
     boolean close() {
         synchronized (lock) {
-            if (!running && socket == null && input == null && output == null) return false;
+            boolean active = running || socket != null || pendingSocket != null
+                    || input != null || output != null;
             running = false;
+            closeQuietly(pendingSocket);
+            pendingSocket = null;
             closeQuietly(socket);
             socket = null;
             input = null;
             output = null;
-            return true;
+            writer.shutdown();
+            return active;
         }
-    }
-
-    boolean isRunning() {
-        return running;
     }
 
     private static void closeQuietly(BluetoothSocket s) {
