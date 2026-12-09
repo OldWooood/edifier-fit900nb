@@ -15,8 +15,10 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
+      # The ubuntu runner image already ships an Android SDK at
+      # $ANDROID_HOME (/usr/local/lib/android/sdk) with cmdline-tools.
+      # Note: android-actions/setup-android@v3 currently fails installing
+      # the removed legacy "tools" package, so install components directly.
       - name: Install SDK components
         run: |
           yes | sdkmanager --licenses >/dev/null || true
