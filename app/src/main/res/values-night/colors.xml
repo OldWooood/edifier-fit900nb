@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Material 3 baseline roles, dark scheme (blue primary).
+     Mirrors every name in values/colors.xml; selected automatically when
+     the system is in dark mode (uiMode night qualifier). -->
+<resources>
+    <color name="md_bg">#0F1218</color>
+    <color name="md_surface">#1C2029</color>
+    <color name="md_surface_inner">#262B36</color>
+    <color name="md_surface_inner_2">#222732</color>
+    <color name="md_on_surface">#E3E5EC</color>
+    <color name="md_on_surface_variant">#A7ABB8</color>
+    <color name="md_faint">#8B909C</color>
+    <color name="md_outline">#8F939E</color>
+    <color name="md_outline_variant">#343945</color>
+    <color name="md_primary">#ABC2FF</color>
+    <color name="md_on_primary">#0A2B73</color>
+    <color name="md_primary_container">#2A447F</color>
+    <color name="md_on_primary_container">#DBE4FF</color>
+    <color name="md_secondary_container">#2E3444</color>
+    <color name="md_on_secondary_container">#E1E4EE</color>
+    <color name="md_error">#FFB4AB</color>
+    <color name="md_on_error">#690005</color>
+    <color name="md_error_container">#8C1D18</color>
+    <color name="md_on_error_container">#FFDAD6</color>
+    <color name="md_success">#57CC84</color>
+    <color name="md_warning">#F5C15D</color>
+    <color name="md_log_bg">#0A0D12</color>
+    <color name="md_log_text">#9FB0C7</color>
+    <color name="md_ripple">#33FFFFFF</color>
+</resources>

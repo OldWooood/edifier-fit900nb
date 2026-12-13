@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Material 3 baseline roles, light scheme (blue primary).
+     MainActivity reads these by name; values-night/ overrides every entry,
+     so the UI follows the system light/dark setting automatically. -->
+<resources>
+    <color name="md_bg">#F4F5F9</color>
+    <color name="md_surface">#FFFFFF</color>
+    <color name="md_surface_inner">#E9EBF2</color>
+    <color name="md_surface_inner_2">#E7E9F1</color>
+    <color name="md_on_surface">#191B21</color>
+    <color name="md_on_surface_variant">#4A4D57</color>
+    <color name="md_faint">#6E727E</color>
+    <color name="md_outline">#767680</color>
+    <color name="md_outline_variant">#C9CBD6</color>
+    <color name="md_primary">#3655C0</color>
+    <color name="md_on_primary">#FFFFFF</color>
+    <color name="md_primary_container">#D8E2FF</color>
+    <color name="md_on_primary_container">#0A1E5B</color>
+    <color name="md_secondary_container">#E1E4F2</color>
+    <color name="md_on_secondary_container">#171A26</color>
+    <color name="md_error">#B3261E</color>
+    <color name="md_on_error">#FFFFFF</color>
+    <color name="md_error_container">#FFDAD6</color>
+    <color name="md_on_error_container">#93000A</color>
+    <color name="md_success">#178A4C</color>
+    <color name="md_warning">#DB8A00</color>
+    <color name="md_log_bg">#E9EBF2</color>
+    <color name="md_log_text">#39415A</color>
+    <color name="md_ripple">#1A000000</color>
+</resources>

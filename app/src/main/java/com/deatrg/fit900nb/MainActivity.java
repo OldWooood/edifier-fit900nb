@@ -40,12 +40,12 @@ import android.text.method.DigitsKeyListener;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.AccelerateDecelerateInterpolator;
@@ -71,19 +71,36 @@ import java.util.WeakHashMap;
 public final class MainActivity extends Activity {
     private static final int REQ_BT = 41;
 
-    private static final int BG = 0xFF0B0E14;
-    private static final int CARD = 0xFF151A23;
-    private static final int CARD_2 = 0xFF10151D;
-    private static final int ROW = 0xFF1C2330;
-    private static final int TEXT = 0xFFE8EDF5;
-    private static final int MUTED = 0xFF8593A8;
-    private static final int FAINT = 0xFF77869A;
-    private static final int ACCENT = 0xFF5B8CFF;
-    private static final int ACCENT_FILL = 0xFF3D6FE8;
-    private static final int ACCENT_DIM = 0x335B8CFF;
-    private static final int GREEN = 0xFF43D39E;
-    private static final int AMBER = 0xFFF0B35B;
-    private static final int RED = 0xFFFF6B6B;
+    // Material 3 palette, loaded from res/values(-night) by loadPalette().
+    // Instance fields (not constants) so onConfigurationChanged can swap in
+    // the other scheme and rebuild the programmatic UI without dropping the
+    // SPP connection. ACCENT_FILL is kept as the alias for "selected/filled".
+    private int BG;
+    private int CARD;
+    private int CARD_2;
+    private int ROW;
+    private int TEXT;
+    private int MUTED;
+    private int FAINT;
+    private int OUTLINE;
+    private int BORDER;
+    private int ACCENT;
+    private int ACCENT_FILL;
+    private int ACCENT_DIM;
+    private int ON_PRIMARY;
+    private int PRIMARY_CONTAINER;
+    private int ON_PRIMARY_CONTAINER;
+    private int SECONDARY_CONTAINER;
+    private int ON_SECONDARY_CONTAINER;
+    private int ON_ERROR;
+    private int DANGER_FILL;
+    private int LOG_BG;
+    private int LOG_TEXT;
+    private int RIPPLE;
+    private int GREEN;
+    private int AMBER;
+    private int RED;
+    private boolean nightMode;
 
     private static final int SETTINGS_BLUETOOTH = 0;
     private static final int SETTINGS_APP = 1;
@@ -97,14 +114,12 @@ public final class MainActivity extends Activity {
     private static final int LOG_LIMIT = 14000;
     private static final long STATUS_PULSE_MS = 760L;
 
-    private static final long PRESS_ANIMATION_MS = 120L;
     private static final long COLOR_TRANSITION_MS = 150L;
     private static final long DISABLED_TRANSITION_MS = 120L;
     private static final long SPINNER_IN_ANIMATION_MS = 100L;
     private static final long SPINNER_OUT_ANIMATION_MS = 80L;
     private static final long PANEL_IN_ANIMATION_MS = 160L;
     private static final long PANEL_OUT_ANIMATION_MS = 120L;
-    private static final float PRESSED_SCALE = 0.98f;
     private static final Interpolator EASE_OUT = new PathInterpolator(0.23f, 1f, 0.32f, 1f);
     private static final ArgbEvaluator ARGB_EVALUATOR = new ArgbEvaluator();
     private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
@@ -198,13 +213,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Window window = getWindow();
-        // Edge-to-edge is enforced from API 35; the theme colors cover newer
-        // versions, these calls only matter below that.
-        if (Build.VERSION.SDK_INT < 35) {
-            window.setStatusBarColor(BG);
-            window.setNavigationBarColor(BG);
-        }
+        nightMode = (getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        loadPalette();
+        applySystemBarAppearance();
 
         density = getResources().getDisplayMetrics().density;
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -248,9 +260,188 @@ public final class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        // Large-screen devices ignore the portrait lock on Android 16. Keep the
-        // SPP connection alive and just re-center the content.
-        if (rootLayout != null) applyContentWidth(rootLayout);
+        // uiMode is in configChanges (see the manifest), so the system does
+        // not recreate us on a light/dark toggle — and must not, or the SPP
+        // socket would drop. Rebuild the programmatic UI from the other
+        // scheme's resources instead; all connection state lives in fields.
+        boolean nowNight = (newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        if (nowNight != nightMode) {
+            nightMode = nowNight;
+            rebuildForThemeChange();
+        } else if (rootLayout != null) {
+            // Large-screen devices ignore the portrait lock on Android 16.
+            applyContentWidth(rootLayout);
+        }
+    }
+
+    /** Loads the Material 3 palette for the current uiMode from resources. */
+    private void loadPalette() {
+        BG = getResources().getColor(R.color.md_bg, getTheme());
+        CARD = getResources().getColor(R.color.md_surface, getTheme());
+        CARD_2 = getResources().getColor(R.color.md_surface_inner_2, getTheme());
+        ROW = getResources().getColor(R.color.md_surface_inner, getTheme());
+        TEXT = getResources().getColor(R.color.md_on_surface, getTheme());
+        MUTED = getResources().getColor(R.color.md_on_surface_variant, getTheme());
+        FAINT = getResources().getColor(R.color.md_faint, getTheme());
+        OUTLINE = getResources().getColor(R.color.md_outline, getTheme());
+        BORDER = getResources().getColor(R.color.md_outline_variant, getTheme());
+        ACCENT = getResources().getColor(R.color.md_primary, getTheme());
+        ACCENT_FILL = ACCENT;
+        ACCENT_DIM = withAlpha(ACCENT, 0x24);
+        ON_PRIMARY = getResources().getColor(R.color.md_on_primary, getTheme());
+        PRIMARY_CONTAINER = getResources().getColor(R.color.md_primary_container, getTheme());
+        ON_PRIMARY_CONTAINER = getResources().getColor(R.color.md_on_primary_container, getTheme());
+        SECONDARY_CONTAINER = getResources().getColor(R.color.md_secondary_container, getTheme());
+        ON_SECONDARY_CONTAINER = getResources().getColor(R.color.md_on_secondary_container, getTheme());
+        ON_ERROR = getResources().getColor(R.color.md_on_error, getTheme());
+        RED = getResources().getColor(R.color.md_error, getTheme());
+        DANGER_FILL = withAlpha(RED, 0x1A);
+        LOG_BG = getResources().getColor(R.color.md_log_bg, getTheme());
+        LOG_TEXT = getResources().getColor(R.color.md_log_text, getTheme());
+        RIPPLE = getResources().getColor(R.color.md_ripple, getTheme());
+        GREEN = getResources().getColor(R.color.md_success, getTheme());
+        AMBER = getResources().getColor(R.color.md_warning, getTheme());
+    }
+
+    /** Bar colors + light/dark icon appearance for the active scheme. */
+    private void applySystemBarAppearance() {
+        Window window = getWindow();
+        if (window == null) return;
+        // Edge-to-edge is enforced from API 35; the theme colors cover newer
+        // versions, these calls only matter below that.
+        if (Build.VERSION.SDK_INT < 35) {
+            window.setStatusBarColor(BG);
+            window.setNavigationBarColor(BG);
+        }
+        boolean lightBars = !nightMode;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller =
+                    window.getDecorView().getWindowInsetsController();
+            if (controller != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(lightBars ? mask : 0, mask);
+            }
+        } else {
+            int flags = window.getDecorView().getSystemUiVisibility();
+            int light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            window.getDecorView().setSystemUiVisibility(
+                    lightBars ? (flags | light) : (flags & ~light));
+        }
+    }
+
+    /**
+     * Rebuilds the whole view tree in the new scheme. Logical state (link,
+     * battery, ANC/scene values, switch tokens, logs) lives in fields and
+     * survives; only transient visuals (spinners, confirm prompt) are
+     * re-derived from that state.
+     */
+    private void rebuildForThemeChange() {
+        int scrollY = mainScroll != null ? mainScroll.getScrollY() : 0;
+        boolean debugVisible = debugCard != null && debugCard.getVisibility() == View.VISIBLE;
+        String consoleText = consoleInput != null
+                ? consoleInput.getText().toString() : "";
+
+        stopStatusPulse();
+        for (ValueAnimator animator : new ArrayList<>(fillAnimations.values())) {
+            animator.cancel();
+        }
+        fillAnimations.clear();
+        for (ValueAnimator animator : new ArrayList<>(textAnimations.values())) {
+            animator.cancel();
+        }
+        textAnimations.clear();
+
+        loadPalette();
+        applySystemBarAppearance();
+        buildUi();
+
+        if (debugVisible) {
+            buildDebugCard();
+            debugCard.setVisibility(View.VISIBLE);
+            if (consoleInput != null && !consoleText.isEmpty()) {
+                consoleInput.setText(consoleText);
+                consoleInput.setSelection(consoleInput.getText().length());
+            }
+            updateAncUi();
+            updateSceneUi();
+            if (logFollow) scrollLogToBottomIfFollowing();
+        }
+
+        setSettingsButtonMode(settingsMode);
+        updateBatteryUi();
+        setBatteryVisible(connected);
+        if (connecting) {
+            statusText.setText("正在连接");
+            setStatusDot(AMBER, true);
+            connectButton.setText("连接中…");
+            connectButton.setEnabled(false);
+            animateAlpha(connectButton, 0.65f);
+            if (selected != null) {
+                deviceText.setText(safeName(selected) + " · " + safeAddress(selected));
+            }
+        } else if (connected) {
+            statusText.setText("已连接");
+            setStatusDot(GREEN, false);
+            connectButton.setText("断开连接");
+            if (selected != null) {
+                deviceText.setText(safeName(selected) + " · " + safeAddress(selected));
+            }
+            if (shutdownButton != null) shutdownButton.setVisibility(View.VISIBLE);
+            if (shutdownConfirmPending) applyShutdownConfirmVisuals();
+            // Mid-switch cooldowns still guard re-taps; restore their visuals.
+            if (ancSwitch.pendingValue >= 0) {
+                showAncSpinner(true);
+                setModeButtonsEnabled(false);
+            }
+            if (sceneSwitch.pendingValue >= 0) {
+                showSceneSpinner(true);
+                setSceneButtonsEnabled(false);
+            }
+        } else {
+            lastDeviceScanAt = -10_000L;
+            refreshTargetDevice();
+        }
+
+        if (mainScroll != null) {
+            final int targetY = scrollY;
+            mainScroll.post(() -> mainScroll.scrollTo(0, targetY));
+            if (motionEnabled()) {
+                mainScroll.setAlpha(0f);
+                mainScroll.animate().alpha(1f).setDuration(COLOR_TRANSITION_MS)
+                        .setInterpolator(EASE_OUT).start();
+            }
+        }
+    }
+
+    /** Recolors a dialog's window and texts for the active scheme. */
+    private void styleDialog(AlertDialog dialog) {
+        Window window = dialog.getWindow();
+        if (window == null) return;
+        window.setBackgroundDrawable(bg(CARD, 24));
+        applyDialogTextColors(window.getDecorView());
+    }
+
+    private void applyDialogTextColors(View view) {
+        if (view instanceof TextView) {
+            TextView textView = (TextView) view;
+            int id = textView.getId();
+            if (id == android.R.id.button1) {
+                textView.setTextColor(ACCENT);
+            } else if (id == android.R.id.button2 || id == android.R.id.button3) {
+                textView.setTextColor(MUTED);
+            } else {
+                textView.setTextColor(TEXT);
+            }
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                applyDialogTextColors(group.getChildAt(i));
+            }
+        }
     }
 
     @Override
@@ -335,18 +526,18 @@ public final class MainActivity extends Activity {
         header.addView(titleBox, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        titleBox.addView(text("Fit900NB", 30, TEXT, Typeface.BOLD));
-        TextView subtitle = text("EDIFIER · 轻量蓝牙控制台", 12, MUTED, Typeface.NORMAL);
-        subtitle.setPadding(0, dp(3), 0, 0);
+        titleBox.addView(text("Fit900NB", 24, TEXT, Typeface.BOLD));
+        TextView subtitle = text("EDIFIER 轻量蓝牙控制台", 13, MUTED, Typeface.NORMAL);
+        subtitle.setPadding(0, dp(4), 0, 0);
         titleBox.addView(subtitle);
 
-        TextView badge = text("SPP", 10, ACCENT, Typeface.BOLD);
+        TextView badge = text("SPP", 11, ACCENT, Typeface.BOLD);
         badge.setGravity(Gravity.CENTER);
         badge.setLetterSpacing(0.12f);
-        badge.setPadding(dp(10), dp(6), dp(10), dp(6));
-        badge.setMinWidth(dp(48));
-        badge.setMinHeight(dp(40));
-        badge.setBackground(statefulBackground(badge, ACCENT_DIM, 20));
+        badge.setPadding(dp(12), dp(6), dp(12), dp(6));
+        badge.setMinWidth(dp(52));
+        badge.setMinHeight(dp(36));
+        badge.setBackground(statefulBackground(badge, ACCENT_DIM, 18));
         badge.setContentDescription("SPP 调试面板，长按显示或隐藏");
         badge.setTooltipText("长按打开调试台");
         badge.setOnLongClickListener(v -> {
@@ -368,7 +559,7 @@ public final class MainActivity extends Activity {
         statusDot = new View(this);
         statusDot.setBackground(oval(FAINT));
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(10), dp(10));
-        dotLp.setMargins(0, 0, dp(12), 0);
+        dotLp.setMargins(dp(2), 0, dp(14), 0);
         statusRow.addView(statusDot, dotLp);
 
         LinearLayout statusBox = new LinearLayout(this);
@@ -376,18 +567,19 @@ public final class MainActivity extends Activity {
         statusRow.addView(statusBox, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        statusText = text("未连接", 15, TEXT, Typeface.BOLD);
+        statusText = text("未连接", 16, TEXT, Typeface.BOLD);
         statusText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         statusBox.addView(statusText);
-        deviceText = text("正在查找已配对的耳机…", 11, MUTED, Typeface.NORMAL);
+        deviceText = text("正在查找已配对的耳机…", 12, MUTED, Typeface.NORMAL);
         deviceText.setPadding(0, dp(3), 0, 0);
         statusBox.addView(deviceText);
 
-        batteryPill = text("—", 12, MUTED, Typeface.BOLD);
+        batteryPill = text("—", 13, MUTED, Typeface.BOLD);
         batteryPill.setGravity(Gravity.CENTER);
-        batteryPill.setPadding(dp(10), dp(6), dp(10), dp(6));
-        batteryPill.setMinHeight(dp(40));
-        batteryPill.setBackground(statefulBackground(batteryPill, ROW, 12));
+        batteryPill.setPadding(dp(12), dp(6), dp(12), dp(6));
+        batteryPill.setMinWidth(dp(52));
+        batteryPill.setMinHeight(dp(36));
+        batteryPill.setBackground(statefulBackground(batteryPill, ROW, 18, BORDER, 1f));
         batteryPill.setContentDescription("电量未知，点击刷新");
         batteryPill.setTooltipText("点击刷新电量");
         batteryPill.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -401,7 +593,7 @@ public final class MainActivity extends Activity {
 
         connectButton = action("连接耳机", true);
         connectButton.setOnClickListener(v -> onConnectClicked());
-        connectionCard.addView(connectButton, btnParams(14));
+        connectionCard.addView(connectButton, btnParams(18));
 
         settingsButton = action("打开系统蓝牙设置", false);
         settingsButton.setOnClickListener(v -> {
@@ -409,12 +601,12 @@ public final class MainActivity extends Activity {
             else if (settingsMode == SETTINGS_PERMISSION) ensureBtPermission();
             else openBluetoothSettings();
         });
-        connectionCard.addView(settingsButton, btnParams(8));
+        connectionCard.addView(settingsButton, btnParams(10));
 
         shutdownButton = dangerAction("关闭耳机电源");
         shutdownButton.setVisibility(View.GONE);
         shutdownButton.setOnClickListener(v -> onShutdownClicked());
-        connectionCard.addView(shutdownButton, btnParams(8));
+        connectionCard.addView(shutdownButton, btnParams(10));
 
         // Noise card
         LinearLayout noiseCard = card();
@@ -426,7 +618,7 @@ public final class MainActivity extends Activity {
         noiseCard.addView(noiseHeader);
         noiseHeader.addView(text("降噪模式", 16, TEXT, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        ancCurrent = text("未获取", 11, MUTED, Typeface.NORMAL);
+        ancCurrent = text("未获取", 12, MUTED, Typeface.NORMAL);
         ancCurrent.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         noiseHeader.addView(ancCurrent);
 
@@ -457,7 +649,7 @@ public final class MainActivity extends Activity {
         sceneHeader.addView(text("模式", 16, TEXT, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        sceneCurrent = text("未获取", 11, MUTED, Typeface.NORMAL);
+        sceneCurrent = text("未获取", 12, MUTED, Typeface.NORMAL);
         sceneCurrent.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         sceneHeader.addView(sceneCurrent);
 
@@ -470,25 +662,31 @@ public final class MainActivity extends Activity {
         sceneSpinnerLp.setMargins(dp(8), 0, 0, 0);
         sceneHeader.addView(sceneSpinner, sceneSpinnerLp);
 
+        // Material segmented button: each segment carries its own outline
+        // and adjacent segments overlap by 1dp to share the divider stroke.
+        // (A single outline on this container would be painted over by the
+        // selected segment's opaque fill, making its border disappear.)
         sceneList = new LinearLayout(this);
         sceneList.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams sceneLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sceneLp.topMargin = dp(14);
+        sceneLp.topMargin = dp(16);
         sceneCard.addView(sceneList, sceneLp);
 
         // Debug card (hidden; long-press the SPP badge to reveal). Its contents
-        // are built lazily on first show — see buildDebugCard().
+        // are built lazily on first show — see buildDebugCard(). Rebuilt from
+        // scratch on every buildUi() (theme change), so reset the lazy flag.
+        debugBuilt = false;
         debugCard = card();
         root.addView(debugCard, cardParams(14));
         debugCard.setVisibility(View.GONE);
 
         TextView footer = text("非官方 App · 仅供个人研究与互操作性测试",
-                9, FAINT, Typeface.NORMAL);
+                11, FAINT, Typeface.NORMAL);
         footer.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        footerLp.topMargin = dp(22);
+        footerLp.topMargin = dp(28);
         root.addView(footer, footerLp);
 
         rebuildModes();
@@ -528,7 +726,7 @@ public final class MainActivity extends Activity {
         ancIndexText = text("ANC 索引 0x" + hex2(ancIndex), 10, MUTED, Typeface.NORMAL);
         ancIndexText.setPadding(dp(8), dp(6), dp(8), dp(6));
         ancIndexText.setMinHeight(dp(40));
-        ancIndexText.setBackground(statefulBackground(ancIndexText, ROW, 20));
+        ancIndexText.setBackground(statefulBackground(ancIndexText, ROW, 20, BORDER, 1f));
         ancIndexText.setContentDescription("修改 ANC 索引");
         ancIndexText.setOnClickListener(v -> showAncIndexDialog());
         installPressFeedback(ancIndexText);
@@ -561,8 +759,10 @@ public final class MainActivity extends Activity {
             }
             return false;
         });
-        consoleInput.setPadding(dp(12), dp(10), dp(12), dp(10));
-        consoleInput.setBackground(bg(CARD_2, 12));
+        consoleInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable consoleBg = bg(CARD_2, 14);
+        consoleBg.setStroke(dp(1), BORDER);
+        consoleInput.setBackground(consoleBg);
         debugCard.addView(consoleInput, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -575,11 +775,11 @@ public final class MainActivity extends Activity {
 
         TextView sendButton = action("发送", true);
         sendButton.setOnClickListener(v -> sendConsole());
-        consoleButtons.addView(sendButton, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        consoleButtons.addView(sendButton, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
         TextView queryButton = action("查询全部", false);
         queryButton.setOnClickListener(v -> queryAll());
-        LinearLayout.LayoutParams queryLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        LinearLayout.LayoutParams queryLp = new LinearLayout.LayoutParams(0, dp(48), 1f);
         queryLp.setMargins(dp(8), 0, 0, 0);
         consoleButtons.addView(queryButton, queryLp);
 
@@ -598,12 +798,14 @@ public final class MainActivity extends Activity {
         addChip(chips, "F2 状态", Protocol.CMD_DEVICE_STATE);
         addChip(chips, "C6 版本", Protocol.CMD_VERSION);
 
-        logView = mono("", 10, 0xFF9FB0C7);
+        logView = mono("", 10, LOG_TEXT);
         logView.setText("", TextView.BufferType.EDITABLE);
         logView.setLineSpacing(dp(2), 1.1f);
         logView.setTextIsSelectable(false);
         logScroll = new ScrollView(this);
-        logScroll.setBackground(bg(0xFF0F131A, 12));
+        GradientDrawable logBg = bg(LOG_BG, 16);
+        logBg.setStroke(dp(1), BORDER);
+        logScroll.setBackground(logBg);
         logScroll.setPadding(dp(10), dp(10), dp(10), dp(10));
         logScroll.setFocusable(false);
         logScroll.setFocusableInTouchMode(false);
@@ -631,8 +833,11 @@ public final class MainActivity extends Activity {
     private LinearLayout card() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setBackground(bg(CARD, 20));
+        card.setPadding(dp(20), dp(20), dp(20), dp(20));
+        // Flat tonal surface with a hairline outline (Material 3 large shape).
+        GradientDrawable surface = bg(CARD, 24);
+        surface.setStroke(dp(1), BORDER);
+        card.setBackground(surface);
         return card;
     }
 
@@ -645,7 +850,7 @@ public final class MainActivity extends Activity {
 
     private LinearLayout.LayoutParams btnParams(int topMarginDp) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
         lp.topMargin = dp(topMarginDp);
         return lp;
     }
@@ -666,11 +871,15 @@ public final class MainActivity extends Activity {
         return view;
     }
 
+    /** Material filled (primary) / filled-tonal (secondary) pill button. */
     private TextView action(String label, boolean primary) {
-        TextView view = text(label, 13, primary ? Color.WHITE : TEXT, Typeface.BOLD);
+        TextView view = text(label, 14, primary ? ON_PRIMARY : ON_SECONDARY_CONTAINER,
+                Typeface.BOLD);
         view.setGravity(Gravity.CENTER);
         view.setPadding(dp(14), 0, dp(14), 0);
-        view.setBackground(statefulBackground(view, primary ? ACCENT_FILL : ROW, 14));
+        view.setBackground(primary
+                ? statefulBackground(view, ACCENT_FILL, 26)
+                : statefulBackground(view, SECONDARY_CONTAINER, 26, BORDER, 1f));
         view.setClickable(true);
         view.setFocusable(true);
         installPressFeedback(view);
@@ -678,10 +887,10 @@ public final class MainActivity extends Activity {
     }
 
     private TextView dangerAction(String label) {
-        TextView view = text(label, 13, RED, Typeface.BOLD);
+        TextView view = text(label, 14, RED, Typeface.BOLD);
         view.setGravity(Gravity.CENTER);
         view.setPadding(dp(14), 0, dp(14), 0);
-        view.setBackground(statefulBackground(view, 0xFF2A171B, 14));
+        view.setBackground(statefulBackground(view, DANGER_FILL, 26, withAlpha(RED, 0x59), 1f));
         view.setClickable(true);
         view.setFocusable(true);
         installPressFeedback(view);
@@ -735,12 +944,18 @@ public final class MainActivity extends Activity {
     }
 
     private Drawable statefulBackground(View view, int color, float radiusDp) {
+        return statefulBackground(view, color, radiusDp, 0, 0f);
+    }
+
+    private Drawable statefulBackground(View view, int color, float radiusDp,
+                                        int strokeColor, float strokeDp) {
         GradientDrawable base = bg(color, radiusDp);
+        if (strokeDp > 0) base.setStroke(dp(strokeDp), strokeColor);
         fillDrawables.put(view, base);
 
-        GradientDrawable pressed = bg(withAlpha(Color.WHITE, 0x18), radiusDp);
+        GradientDrawable pressed = bg(RIPPLE, radiusDp);
         GradientDrawable focused = bg(Color.TRANSPARENT, radiusDp);
-        focused.setStroke(dp(2), withAlpha(Color.WHITE, 0xCC));
+        focused.setStroke(dp(2), withAlpha(ACCENT, 0xCC));
         StateListDrawable overlay = new StateListDrawable();
         overlay.addState(new int[]{android.R.attr.state_focused}, focused);
         overlay.addState(new int[]{android.R.attr.state_pressed}, pressed);
@@ -750,12 +965,25 @@ public final class MainActivity extends Activity {
         if (!motionEnabled()) return content;
 
         GradientDrawable mask = bg(Color.WHITE, radiusDp);
-        return new RippleDrawable(
-                ColorStateList.valueOf(withAlpha(Color.WHITE, 0x33)), content, mask);
+        return new RippleDrawable(ColorStateList.valueOf(RIPPLE), content, mask);
+    }
+
+    /** Restrokes a registered fill (used for the selected-mode outline). */
+    private void setFillStroke(View view, float strokeDp, int strokeColor) {
+        GradientDrawable fill = fillDrawables.get(view);
+        if (fill == null) return;
+        if (strokeDp > 0) {
+            fill.setStroke(dp(strokeDp), strokeColor);
+        } else {
+            fill.setStroke(0, Color.TRANSPARENT);
+        }
+        view.invalidate();
     }
 
     private void installPressFeedback(View view) {
         // Clickable TextViews should be announced as buttons by screen readers.
+        // Press feedback itself comes from the RippleDrawable in
+        // statefulBackground() — native Android buttons don't scale on press.
         view.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override
             public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
@@ -763,36 +991,6 @@ public final class MainActivity extends Activity {
                 info.setClassName("android.widget.Button");
             }
         });
-        view.setOnTouchListener((v, event) -> {
-            if (!v.isEnabled()) return false;
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    animateScale(v, PRESSED_SCALE);
-                    break;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    animateScale(v, 1f);
-                    break;
-                default:
-                    break;
-            }
-            return false;
-        });
-    }
-
-    private void animateScale(View view, float scale) {
-        if (!motionEnabled()) {
-            view.animate().cancel();
-            view.setScaleX(1f);
-            view.setScaleY(1f);
-            return;
-        }
-        view.animate()
-                .scaleX(scale)
-                .scaleY(scale)
-                .setDuration(PRESS_ANIMATION_MS)
-                .setInterpolator(EASE_OUT)
-                .start();
     }
 
     private void animateAlpha(View view, float alpha) {
@@ -947,7 +1145,7 @@ public final class MainActivity extends Activity {
     private void applyContentWidth(LinearLayout root) {
         int widthDp = getResources().getConfiguration().screenWidthDp;
         int sidePaddingDp = Math.max(20, (widthDp - 560) / 2);
-        root.setPadding(dp(sidePaddingDp), dp(20), dp(sidePaddingDp), dp(40));
+        root.setPadding(dp(sidePaddingDp), dp(24), dp(sidePaddingDp), dp(48));
     }
 
     private String appVersion() {
@@ -1017,13 +1215,15 @@ public final class MainActivity extends Activity {
     private void showPermissionSettingsDialog() {
         if (permissionDialogShown) return;
         permissionDialogShown = true;
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("需要蓝牙权限")
                 .setMessage("“附近的设备”权限用于查找并连接已配对的耳机。也可以稍后在应用设置中手动开启。")
-                .setPositiveButton("去设置", (dialog, which) -> openAppSettings())
+                .setPositiveButton("去设置", (d, which) -> openAppSettings())
                 .setNegativeButton("稍后", null)
-                .setOnDismissListener(dialog -> permissionDialogShown = false)
-                .show();
+                .setOnDismissListener(d -> permissionDialogShown = false)
+                .create();
+        dialog.show();
+        styleDialog(dialog);
     }
 
     private void refreshTargetDevice() {
@@ -1409,8 +1609,7 @@ public final class MainActivity extends Activity {
             shutdownConfirmPending = true;
             final int token = ++shutdownConfirmToken;
             shutdownButton.setText("再次点击确认关机");
-            animateTextColor(shutdownButton, Color.WHITE);
-            animateFillColor(shutdownButton, 0xFF5A1F2A);
+            applyShutdownConfirmVisuals();
             ui.postDelayed(() -> {
                 if (token == shutdownConfirmToken && shutdownConfirmPending) {
                     resetShutdownButton();
@@ -1433,12 +1632,21 @@ public final class MainActivity extends Activity {
         }, 4000);
     }
 
+    /** Solid error fill for the armed (awaiting second tap) shutdown state. */
+    private void applyShutdownConfirmVisuals() {
+        if (shutdownButton == null) return;
+        animateTextColor(shutdownButton, ON_ERROR);
+        animateFillColor(shutdownButton, RED);
+        setFillStroke(shutdownButton, 1f, withAlpha(RED, 0x59));
+    }
+
     private void resetShutdownButton() {
         shutdownConfirmPending = false;
         if (shutdownButton == null) return;
         shutdownButton.setText("关闭耳机电源");
         animateTextColor(shutdownButton, RED);
-        animateFillColor(shutdownButton, 0xFF2A171B);
+        animateFillColor(shutdownButton, DANGER_FILL);
+        setFillStroke(shutdownButton, 1f, withAlpha(RED, 0x59));
         shutdownButton.setEnabled(true);
         animateAlpha(shutdownButton, 1f);
     }
@@ -1519,8 +1727,10 @@ public final class MainActivity extends Activity {
             batteryPill.setContentDescription(batteryPercent < 0
                     ? "电量未知，点击刷新" : "电量 " + batteryPercent + "%"
                     + (charging ? "，充电中" : "") + "，点击刷新");
-            animateTextColor(batteryPill, batteryPercent < 0 ? MUTED : Color.WHITE);
-            animateFillColor(batteryPill, batteryPercent < 0 ? ROW : ACCENT_DIM);
+            animateTextColor(batteryPill,
+                    batteryPercent < 0 ? MUTED : ON_PRIMARY_CONTAINER);
+            animateFillColor(batteryPill,
+                    batteryPercent < 0 ? ROW : PRIMARY_CONTAINER);
         }
     }
 
@@ -1604,7 +1814,7 @@ public final class MainActivity extends Activity {
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                if (i > 0) rowLp.topMargin = dp(6);
+                if (i > 0) rowLp.topMargin = dp(8);
                 modeList.addView(row, rowLp);
             }
             boolean lastInRow = i % 3 == 2 || i == names.length - 1;
@@ -1612,14 +1822,14 @@ public final class MainActivity extends Activity {
         }
     }
 
-    /** Shared builder for the ANC mode grid and the scene row buttons. */
+    /** Builder for the ANC mode grid tiles. */
     private TextView gridButton(String name, boolean lastInRow,
                                 View.OnClickListener listener, ViewGroup parent) {
-        TextView button = text(name, 12, TEXT, Typeface.BOLD);
+        TextView button = text(name, 13, TEXT, Typeface.BOLD);
         button.setGravity(Gravity.CENTER);
-        button.setPadding(dp(9), dp(10), dp(9), dp(10));
-        button.setMinHeight(dp(48));
-        button.setBackground(statefulBackground(button, ROW, 12));
+        button.setPadding(dp(10), dp(12), dp(10), dp(12));
+        button.setMinHeight(dp(52));
+        button.setBackground(statefulBackground(button, ROW, 16, BORDER, 1f));
         button.setClickable(true);
         button.setFocusable(true);
         button.setOnClickListener(listener);
@@ -1627,7 +1837,39 @@ public final class MainActivity extends Activity {
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(0, 0, lastInRow ? 0 : dp(6), 0);
+        lp.setMargins(0, 0, lastInRow ? 0 : dp(8), 0);
+        parent.addView(button, lp);
+        return button;
+    }
+
+    /**
+     * Builder for one segment of the scene segmented button. Each segment
+     * is a fully outlined button; a -1dp right margin on all but the last
+     * overlaps the next segment's left stroke so borders merge into shared
+     * dividers, like Material's segmented-button group.
+     */
+    private TextView segmentButton(String name, boolean first, boolean last,
+                                   View.OnClickListener listener, ViewGroup parent) {
+        TextView button = text(name, 13, TEXT, Typeface.BOLD);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(dp(8), dp(12), dp(8), dp(12));
+        button.setBackground(statefulBackground(
+                button, Color.TRANSPARENT, 20, OUTLINE, 1f));
+        GradientDrawable fill = fillDrawables.get(button);
+        if (fill != null) {
+            float r = dp(20);
+            float tl = first ? r : 0f;
+            float tr = last ? r : 0f;
+            // Corner order: top-left, top-right, bottom-right, bottom-left.
+            fill.setCornerRadii(new float[]{tl, tl, tr, tr, tr, tr, tl, tl});
+        }
+        button.setClickable(true);
+        button.setFocusable(true);
+        button.setOnClickListener(listener);
+        installPressFeedback(button);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        if (!last) lp.rightMargin = -dp(1);
         parent.addView(button, lp);
         return button;
     }
@@ -1648,8 +1890,9 @@ public final class MainActivity extends Activity {
 
         for (ModeRow row : modeRows) {
             boolean applied = row.value == ancValue;
-            animateFillColor(row.button, applied ? ACCENT_FILL : ROW);
-            animateTextColor(row.button, applied ? Color.WHITE : TEXT);
+            animateFillColor(row.button, applied ? PRIMARY_CONTAINER : ROW);
+            animateTextColor(row.button, applied ? ON_PRIMARY_CONTAINER : TEXT);
+            setFillStroke(row.button, applied ? 1.5f : 1f, applied ? ACCENT : BORDER);
             row.button.setSelected(applied);
             row.button.setContentDescription(row.button.getText()
                     + (applied ? "，已选中" : ""));
@@ -1717,8 +1960,8 @@ public final class MainActivity extends Activity {
     }
 
     private void createSceneButton(int mode, String name, boolean last) {
-        TextView button = gridButton(name, last, v -> setScene(mode), sceneList);
-        sceneRows.add(new SceneRow(mode, button));
+        TextView button = segmentButton(name, mode == 0, last, v -> setScene(mode), sceneList);
+        sceneRows.add(new SceneRow(mode, name, button));
     }
 
     private void updateSceneUi() {
@@ -1727,10 +1970,14 @@ public final class MainActivity extends Activity {
         sceneCurrent.setText(sceneMode >= 0 ? prefix + sceneName(sceneMode) : "未获取");
         for (SceneRow row : sceneRows) {
             boolean applied = row.mode == sceneMode;
-            animateFillColor(row.button, applied ? ACCENT_FILL : ROW);
-            animateTextColor(row.button, applied ? Color.WHITE : TEXT);
+            animateFillColor(row.button,
+                    applied ? SECONDARY_CONTAINER : Color.TRANSPARENT);
+            animateTextColor(row.button,
+                    applied ? ON_SECONDARY_CONTAINER : TEXT);
+            // Material segmented buttons mark the selection with a check.
+            row.button.setText(applied ? "✓ " + row.name : row.name);
             row.button.setSelected(applied);
-            row.button.setContentDescription(row.button.getText()
+            row.button.setContentDescription(row.name
                     + (applied ? "，已选中" : ""));
         }
         updateInfo();
@@ -1808,6 +2055,7 @@ public final class MainActivity extends Activity {
                 .setNegativeButton("取消", null)
                 .create();
         dialog.setOnShowListener(d -> {
+            styleDialog(dialog);
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
                 String raw = input.getText().toString().trim();
                 if (raw.startsWith("0x") || raw.startsWith("0X")) {
@@ -1892,7 +2140,7 @@ public final class MainActivity extends Activity {
         chip.setGravity(Gravity.CENTER);
         chip.setPadding(dp(11), dp(8), dp(11), dp(8));
         chip.setMinHeight(dp(40));
-        chip.setBackground(statefulBackground(chip, ROW, 18));
+        chip.setBackground(statefulBackground(chip, ROW, 20, BORDER, 1f));
         chip.setClickable(true);
         chip.setFocusable(true);
         chip.setOnClickListener(v -> sendCommand(cmd, Protocol.EMPTY));
@@ -1993,10 +2241,12 @@ public final class MainActivity extends Activity {
 
     private static final class SceneRow {
         final int mode;
+        final String name;
         final TextView button;
 
-        SceneRow(int mode, TextView button) {
+        SceneRow(int mode, String name, TextView button) {
             this.mode = mode;
+            this.name = name;
             this.button = button;
         }
     }

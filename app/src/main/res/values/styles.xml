@@ -1,13 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Light scheme. The UI is built programmatically (MainActivity owns the
+     palette via R.color.md_*), so this theme only covers the window and
+     dialogs before/around the first frame. values-night/ swaps both the
+     parent theme and every color when the system goes dark. -->
 <resources>
-    <!-- Theme colors mirror the BG/ACCENT constants in MainActivity.java
-         (the app builds its UI programmatically, so Java owns the palette;
-         these literals only theme the window before the first frame). -->
-    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#0B0E14</item>
-        <item name="android:statusBarColor">#0B0E14</item>
-        <item name="android:navigationBarColor">#0B0E14</item>
-        <item name="android:windowLightStatusBar">false</item>
-        <item name="android:colorAccent">#5B8CFF</item>
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/md_bg</item>
+        <item name="android:statusBarColor">@color/md_bg</item>
+        <item name="android:navigationBarColor">@color/md_bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">@color/md_primary</item>
+        <item name="android:textColorPrimary">@color/md_on_surface</item>
+        <item name="android:textColorSecondary">@color/md_on_surface_variant</item>
         <item name="android:fontFamily">sans</item>
         <item name="android:windowActionModeOverlay">true</item>
     </style>

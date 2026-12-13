@@ -1,43 +1,45 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
 
-    <!-- Headband -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M34,58 C34,42 42,32 54,32 C66,32 74,42 74,58"
-        android:strokeColor="#FF6C97FF"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="8" />
-
-    <!-- Thin highlight along the outer edge of the headband -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M32,58 C32,40 41,30 54,30 C67,30 76,40 76,58"
-        android:strokeColor="#FFA9C6FF"
-        android:strokeLineCap="round"
-        android:strokeWidth="1.2" />
-
-    <!-- Left earcup -->
-    <path
-        android:fillColor="#FF4D7BF0"
-        android:pathData="M34,52 C37.31,52 40,54.69 40,58 L40,74 C40,77.31 37.31,80 34,80 C30.69,80 28,77.31 28,74 L28,58 C28,54.69 30.69,52 34,52 Z" />
-
-    <!-- Right earcup -->
-    <path
-        android:fillColor="#FF4D7BF0"
-        android:pathData="M74,52 C77.31,52 80,54.69 80,58 L80,74 C80,77.31 77.31,80 74,80 C70.69,80 68,77.31 68,74 L68,58 C68,54.69 70.69,52 74,52 Z" />
-
-    <!-- Left cushion -->
-    <path
-        android:fillColor="#FF1C2D4E"
-        android:pathData="M34,58 C35.66,58 37,59.34 37,61 L37,71 C37,72.66 35.66,74 34,74 C32.34,74 31,72.66 31,71 L31,61 C31,59.34 32.34,58 34,58 Z" />
-
-    <!-- Right cushion -->
-    <path
-        android:fillColor="#FF1C2D4E"
-        android:pathData="M74,58 C75.66,58 77,59.34 77,61 L77,71 C77,72.66 75.66,74 74,74 C72.34,74 71,72.66 71,71 L71,61 C71,59.34 72.34,58 74,58 Z" />
+    <!-- Material 3 adaptive foreground: bold headphone pictogram with
+         layered detail (headband cushion, yokes, earcup shell + cushion,
+         speaker grille, status LED). All critical art stays inside the
+         66dp safe circle; details are tonal so the silhouette still
+         reads at 48dp. The monochrome layer carries the same outer
+         silhouette with the cushion knocked out. -->
+    <!-- Headband, outer shell -->
+    <path android:fillColor="#00000000" android:pathData="M35,64 C35,41 43,30 54,30 C65,30 73,41 73,64"
+        android:strokeColor="#FFFFFFFF" android:strokeLineCap="round"
+        android:strokeLineJoin="round" android:strokeWidth="12" />
+    <!-- Headband inner cushion -->
+    <path android:fillColor="#00000000" android:pathData="M42,62 C42,46 46,38.5 54,38.5 C62,38.5 66,46 66,62"
+        android:strokeColor="#FF8FA8F0" android:strokeLineCap="round"
+        android:strokeLineJoin="round" android:strokeWidth="5" />
+    <!-- Yoke joining headband to earcup -->
+    <path android:fillColor="#FF8FA8F0" android:pathData="M35,42 H37 A2.5,2.5 0 0 1 39.5,44.5 V49.5 A2.5,2.5 0 0 1 37,52 H35 A2.5,2.5 0 0 1 32.5,49.5 V44.5 A2.5,2.5 0 0 1 35,42 Z" />
+    <!-- Earcup shell -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M36,47 A9,9 0 0 1 45,56 V69 A9,9 0 0 1 36,78 A9,9 0 0 1 27,69 V56 A9,9 0 0 1 36,47 Z" />
+    <!-- Cushion -->
+    <path android:fillColor="#FFAFC2FF" android:pathData="M36,54 A5,5 0 0 1 41,59 V67 A5,5 0 0 1 36,72 A5,5 0 0 1 31,67 V59 A5,5 0 0 1 36,54 Z" />
+    <!-- Yoke joining headband to earcup -->
+    <path android:fillColor="#FF8FA8F0" android:pathData="M71,42 H73 A2.5,2.5 0 0 1 75.5,44.5 V49.5 A2.5,2.5 0 0 1 73,52 H71 A2.5,2.5 0 0 1 68.5,49.5 V44.5 A2.5,2.5 0 0 1 71,42 Z" />
+    <!-- Earcup shell -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M72,47 A9,9 0 0 1 81,56 V69 A9,9 0 0 1 72,78 A9,9 0 0 1 63,69 V56 A9,9 0 0 1 72,47 Z" />
+    <!-- Cushion -->
+    <path android:fillColor="#FFAFC2FF" android:pathData="M72,54 A5,5 0 0 1 77,59 V67 A5,5 0 0 1 72,72 A5,5 0 0 1 67,67 V59 A5,5 0 0 1 72,54 Z" />
+    <!-- Speaker grille -->
+    <path android:fillColor="#FF3655C0" android:pathData="M34.7,59 A1.3,1.3 0 0 1 37.3,59 A1.3,1.3 0 0 1 34.7,59 Z" />
+    <!-- Speaker grille -->
+    <path android:fillColor="#FF3655C0" android:pathData="M34.7,63 A1.3,1.3 0 0 1 37.3,63 A1.3,1.3 0 0 1 34.7,63 Z" />
+    <!-- Speaker grille -->
+    <path android:fillColor="#FF3655C0" android:pathData="M34.7,67 A1.3,1.3 0 0 1 37.3,67 A1.3,1.3 0 0 1 34.7,67 Z" />
+    <!-- Speaker grille -->
+    <path android:fillColor="#FF3655C0" android:pathData="M70.7,59 A1.3,1.3 0 0 1 73.3,59 A1.3,1.3 0 0 1 70.7,59 Z" />
+    <!-- Speaker grille -->
+    <path android:fillColor="#FF3655C0" android:pathData="M70.7,63 A1.3,1.3 0 0 1 73.3,63 A1.3,1.3 0 0 1 70.7,63 Z" />
+    <!-- Speaker grille -->
+    <path android:fillColor="#FF3655C0" android:pathData="M70.7,67 A1.3,1.3 0 0 1 73.3,67 A1.3,1.3 0 0 1 70.7,67 Z" />
+    <!-- Status LED on the left earcup shell -->
+    <path android:fillColor="#FF57CC84" android:pathData="M38.2,72 A1.8,1.8 0 0 1 41.8,72 A1.8,1.8 0 0 1 38.2,72 Z" />
 </vector>

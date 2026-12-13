@@ -13,6 +13,7 @@
 
 - 自动查找系统已配对的 `EDIFIER` / `Fit900` 设备，优先选择 Fit900NB，并排除不同产品的 Fit900NB Turbo
 - 单实例 Activity：回到桌面再点图标会复用原界面，不会多开 MainActivity，SPP 连接状态保持
+- 界面按 Material 3 配色跟随系统浅色/深色自动切换；深浅切换不会重建 Activity、不会中断 SPP 连接，调试台与滚动位置保持不变
 - 平板 / 折叠屏内容最大 560dp 居中；大屏旋转时保持连接，不重建 Activity
 - SPP 连接：`EDF00000-EDFE-DFED-FEDF-EDFEDFEDFEDF`，失败自动回退 RFCOMM channel 1；连接失败会直接显示在状态卡里，不只写进调试日志
 - 回到前台或从系统快捷开关切换蓝牙后，会自动重新读取配对状态
