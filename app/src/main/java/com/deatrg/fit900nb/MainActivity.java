@@ -50,6 +50,7 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.animation.Interpolator;
+import android.view.animation.OvershootInterpolator;
 import android.view.animation.PathInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
@@ -115,6 +116,8 @@ public final class MainActivity extends Activity {
     private static final long STATUS_PULSE_MS = 760L;
 
     private static final long COLOR_TRANSITION_MS = 150L;
+    private static final long SELECTION_TRANSITION_MS = 300L;
+    private static final long SELECTION_POP_MS = 280L;
     private static final long DISABLED_TRANSITION_MS = 120L;
     private static final long SPINNER_IN_ANIMATION_MS = 100L;
     private static final long SPINNER_OUT_ANIMATION_MS = 80L;
@@ -154,6 +157,7 @@ public final class MainActivity extends Activity {
     private final Map<View, GradientDrawable> fillDrawables = new WeakHashMap<>();
     private final Map<View, ValueAnimator> fillAnimations = new WeakHashMap<>();
     private final Map<View, ValueAnimator> textAnimations = new WeakHashMap<>();
+    private final Map<View, ValueAnimator> popAnimations = new WeakHashMap<>();
     private final SwitchState ancSwitch = new SwitchState();
     private final SwitchState sceneSwitch = new SwitchState();
 
@@ -353,6 +357,10 @@ public final class MainActivity extends Activity {
             animator.cancel();
         }
         textAnimations.clear();
+        for (ValueAnimator animator : new ArrayList<>(popAnimations.values())) {
+            animator.cancel();
+        }
+        popAnimations.clear();
 
         loadPalette();
         applySystemBarAppearance();
@@ -468,6 +476,10 @@ public final class MainActivity extends Activity {
             animator.cancel();
         }
         textAnimations.clear();
+        for (ValueAnimator animator : new ArrayList<>(popAnimations.values())) {
+            animator.cancel();
+        }
+        popAnimations.clear();
         if (spp != null) {
             spp.close();
             spp = null;
@@ -567,29 +579,36 @@ public final class MainActivity extends Activity {
         statusRow.addView(statusBox, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        // Title line: "已连接 · 51%" — battery level rides inline after
+        // the status word, no label and no chip.
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.BOTTOM);
+        statusBox.addView(titleRow);
+
         statusText = text("未连接", 16, TEXT, Typeface.BOLD);
         statusText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        statusBox.addView(statusText);
-        deviceText = text("正在查找已配对的耳机…", 12, MUTED, Typeface.NORMAL);
-        deviceText.setPadding(0, dp(3), 0, 0);
-        statusBox.addView(deviceText);
+        titleRow.addView(statusText);
 
-        batteryPill = text("—", 13, MUTED, Typeface.BOLD);
-        batteryPill.setGravity(Gravity.CENTER);
-        batteryPill.setPadding(dp(12), dp(6), dp(12), dp(6));
-        batteryPill.setMinWidth(dp(52));
-        batteryPill.setMinHeight(dp(36));
-        batteryPill.setBackground(statefulBackground(batteryPill, ROW, 18, BORDER, 1f));
+        batteryPill = text("· —", 16, MUTED, Typeface.NORMAL);
+        batteryPill.setGravity(Gravity.CENTER_VERTICAL);
+        // No vertical padding or min height: at the same 16sp the line
+        // height then matches the title exactly, so appearing/disappearing
+        // never re-centers the title row (which read as a size jump).
+        batteryPill.setPadding(dp(6), 0, dp(6), 0);
+        batteryPill.setBackground(statefulBackground(
+                batteryPill, Color.TRANSPARENT, 12));
         batteryPill.setContentDescription("电量未知，点击刷新");
         batteryPill.setTooltipText("点击刷新电量");
         batteryPill.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         batteryPill.setVisibility(View.GONE);
         batteryPill.setOnClickListener(v -> queryBattery());
         installPressFeedback(batteryPill);
-        LinearLayout.LayoutParams batteryPillLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        batteryPillLp.setMargins(dp(10), 0, 0, 0);
-        statusRow.addView(batteryPill, batteryPillLp);
+        titleRow.addView(batteryPill);
+
+        deviceText = text("正在查找已配对的耳机…", 12, MUTED, Typeface.NORMAL);
+        deviceText.setPadding(0, dp(3), 0, 0);
+        statusBox.addView(deviceText);
 
         connectButton = action("连接耳机", true);
         connectButton.setOnClickListener(v -> onConnectClicked());
@@ -1027,6 +1046,10 @@ public final class MainActivity extends Activity {
     }
 
     private void animateFillColor(View view, int color) {
+        animateFillColor(view, color, COLOR_TRANSITION_MS);
+    }
+
+    private void animateFillColor(View view, int color, long durationMs) {
         GradientDrawable fill = fillDrawables.get(view);
         Integer current = null;
         if (fill != null && fill.getColor() != null) {
@@ -1041,7 +1064,7 @@ public final class MainActivity extends Activity {
         if (previous != null) previous.cancel();
 
         ValueAnimator animator = ValueAnimator.ofObject(ARGB_EVALUATOR, current, color);
-        animator.setDuration(COLOR_TRANSITION_MS);
+        animator.setDuration(durationMs);
         animator.setInterpolator(EASE_OUT);
         animator.addUpdateListener(animation ->
                 applyFillColor(view, (Integer) animation.getAnimatedValue()));
@@ -1056,6 +1079,10 @@ public final class MainActivity extends Activity {
     }
 
     private void animateTextColor(TextView view, int color) {
+        animateTextColor(view, color, COLOR_TRANSITION_MS);
+    }
+
+    private void animateTextColor(TextView view, int color, long durationMs) {
         int current = view.getCurrentTextColor();
         if (!motionEnabled() || current == color) {
             ValueAnimator previous = textAnimations.remove(view);
@@ -1068,7 +1095,7 @@ public final class MainActivity extends Activity {
         if (previous != null) previous.cancel();
 
         ValueAnimator animator = ValueAnimator.ofObject(ARGB_EVALUATOR, current, color);
-        animator.setDuration(COLOR_TRANSITION_MS);
+        animator.setDuration(durationMs);
         animator.setInterpolator(EASE_OUT);
         animator.addUpdateListener(animation ->
                 view.setTextColor((Integer) animation.getAnimatedValue()));
@@ -1079,6 +1106,45 @@ public final class MainActivity extends Activity {
             }
         });
         textAnimations.put(view, animator);
+        animator.start();
+    }
+
+    /**
+     * Small overshoot scale-up when a mode becomes selected, so the new
+     * selection visibly lands instead of snapping in. Driven by its own
+     * ValueAnimator (not ViewPropertyAnimator) so the disabled-alpha
+     * animation that follows a tap cannot cancel it.
+     */
+    private void popView(View view) {
+        if (!motionEnabled()) return;
+        ValueAnimator previous = popAnimations.remove(view);
+        if (previous != null) previous.cancel();
+        view.setScaleX(0.93f);
+        view.setScaleY(0.93f);
+        ValueAnimator animator = ValueAnimator.ofFloat(0.93f, 1f);
+        animator.setDuration(SELECTION_POP_MS);
+        animator.setInterpolator(new OvershootInterpolator(1.4f));
+        animator.addUpdateListener(animation -> {
+            float scale = (float) animation.getAnimatedValue();
+            view.setScaleX(scale);
+            view.setScaleY(scale);
+        });
+        animator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (popAnimations.get(view) == animation) popAnimations.remove(view);
+                view.setScaleX(1f);
+                view.setScaleY(1f);
+            }
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                if (popAnimations.get(view) == animation) popAnimations.remove(view);
+                view.setScaleX(1f);
+                view.setScaleY(1f);
+            }
+        });
+        popAnimations.put(view, animator);
         animator.start();
     }
 
@@ -1723,19 +1789,22 @@ public final class MainActivity extends Activity {
     private void updateBatteryUi() {
         if (batteryPill != null) {
             batteryPill.setText(batteryPercent < 0
-                    ? "—" : batteryPercent + "%" + (charging ? " ⚡" : ""));
+                    ? "· —" : "· " + batteryPercent + "%" + (charging ? " ⚡" : ""));
             batteryPill.setContentDescription(batteryPercent < 0
                     ? "电量未知，点击刷新" : "电量 " + batteryPercent + "%"
                     + (charging ? "，充电中" : "") + "，点击刷新");
-            animateTextColor(batteryPill,
-                    batteryPercent < 0 ? MUTED : ON_PRIMARY_CONTAINER);
-            animateFillColor(batteryPill,
-                    batteryPercent < 0 ? ROW : PRIMARY_CONTAINER);
+            animateTextColor(batteryPill, MUTED);
+            // Only ride along with the title once a level is known.
+            batteryPill.setVisibility(connected && batteryPercent >= 0
+                    ? View.VISIBLE : View.GONE);
         }
     }
 
     private void setBatteryVisible(boolean visible) {
-        if (batteryPill != null) batteryPill.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (batteryPill != null) {
+            batteryPill.setVisibility(visible && batteryPercent >= 0
+                    ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void parseAnc(byte[] payload) {
@@ -1890,12 +1959,17 @@ public final class MainActivity extends Activity {
 
         for (ModeRow row : modeRows) {
             boolean applied = row.value == ancValue;
-            animateFillColor(row.button, applied ? PRIMARY_CONTAINER : ROW);
-            animateTextColor(row.button, applied ? ON_PRIMARY_CONTAINER : TEXT);
+            boolean newlyApplied = applied && !row.applied;
+            row.applied = applied;
+            animateFillColor(row.button, applied ? PRIMARY_CONTAINER : ROW,
+                    SELECTION_TRANSITION_MS);
+            animateTextColor(row.button, applied ? ON_PRIMARY_CONTAINER : TEXT,
+                    SELECTION_TRANSITION_MS);
             setFillStroke(row.button, applied ? 1.5f : 1f, applied ? ACCENT : BORDER);
             row.button.setSelected(applied);
             row.button.setContentDescription(row.button.getText()
                     + (applied ? "，已选中" : ""));
+            if (newlyApplied) popView(row.button);
         }
         updateInfo();
     }
@@ -1970,15 +2044,20 @@ public final class MainActivity extends Activity {
         sceneCurrent.setText(sceneMode >= 0 ? prefix + sceneName(sceneMode) : "未获取");
         for (SceneRow row : sceneRows) {
             boolean applied = row.mode == sceneMode;
+            boolean newlyApplied = applied && !row.applied;
+            row.applied = applied;
             animateFillColor(row.button,
-                    applied ? SECONDARY_CONTAINER : Color.TRANSPARENT);
+                    applied ? SECONDARY_CONTAINER : Color.TRANSPARENT,
+                    SELECTION_TRANSITION_MS);
             animateTextColor(row.button,
-                    applied ? ON_SECONDARY_CONTAINER : TEXT);
+                    applied ? ON_SECONDARY_CONTAINER : TEXT,
+                    SELECTION_TRANSITION_MS);
             // Material segmented buttons mark the selection with a check.
             row.button.setText(applied ? "✓ " + row.name : row.name);
             row.button.setSelected(applied);
             row.button.setContentDescription(row.name
                     + (applied ? "，已选中" : ""));
+            if (newlyApplied) popView(row.button);
         }
         updateInfo();
     }
@@ -2232,6 +2311,7 @@ public final class MainActivity extends Activity {
     private static final class ModeRow {
         final int value;
         final TextView button;
+        boolean applied;
 
         ModeRow(int value, TextView button) {
             this.value = value;
@@ -2243,6 +2323,7 @@ public final class MainActivity extends Activity {
         final int mode;
         final String name;
         final TextView button;
+        boolean applied;
 
         SceneRow(int mode, String name, TextView button) {
             this.mode = mode;
